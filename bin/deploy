@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# Apply a rendered Tokonoma config directory to an EKS cluster by installing the
+# all-in-one `tokonoma` chart. The default config dir is ./config — produced by
+# `bin/render` (run it first, or pass any render flag — `--from-tf=<dir>`,
+# `--customer=`, etc. — and this script renders automatically).
+#
+# Two ways to use this script:
+#
+#   1. Render and apply in one shot:
+#        ./bin/deploy --from-tf=../infra/tokonoma
+#      Forwards every render flag to bin/render, then installs the chart.
+#
+#   2. Apply a previously-rendered config (inspect-then-apply / GitOps):
+#        ./bin/deploy --config=../deployments/acme/config
+#      Skips the render step. The config dir must contain manifest.json and
+#      tokonoma.values.yaml written by bin/render.
+#
+# Terraform must first create the cluster, namespace, gp3 StorageClass and
+# any optional infrastructure required by the workloads.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# shellcheck source=helpers
+source "${SCRIPT_DIR}/helpers"
+
+OCI_CHART="oci://public.ecr.aws/tokonoma/charts/tokonoma"
+HELM_TIMEOUT="${HELM_TIMEOUT:-10m}"
+
+# --- Parse arguments --------------------------------------------------------
+
+CONFIG_DIR="./config"
+SKIP_NAMESPACE_CHECK=false
+RENDER_REQUESTED=false
+RENDER_ARGS=()
+
+USAGE="Usage: $0 [--config=<dir>] [--from-tf=<dir>] [--customer=<name>] [--cluster=<name>] [--region=<aws-region>] [--s3-bucket=<bucket>] [--attachments-bucket=<bucket>] [--namespace=<ns>] [--cognito-user-pool-id=<id>] [--cognito-domain-prefix=<prefix>] [--mcp-domain=<domain>] [--chart-version=<version>] [--mcp-image-tag=<tag>] [--storage-class=<class>] [--release-name=<name>] [--values-overrides-dir=<dir>] [--memory-only | --telemetry] [--skip-namespace-check]   (default --config is ./config)"
+
+for arg in "$@"; do
+  case "$arg" in
+    --config=*)                CONFIG_DIR="${arg#--config=}" ;;
+    --skip-namespace-check)    SKIP_NAMESPACE_CHECK=true ;;
+    # Everything else is a render flag; forward it and trigger a render.
+    --from-tf=*|--customer=*|--cluster=*|--region=*|--s3-bucket=*|\
+    --attachments-bucket=*|--namespace=*|--cognito-user-pool-id=*|\
+    --cognito-domain-prefix=*|--mcp-domain=*|--chart-version=*|--mcp-image-tag=*|\
+    --storage-class=*|--release-name=*|--values-overrides-dir=*|--memory-only|--telemetry)
+      RENDER_ARGS+=("$arg"); RENDER_REQUESTED=true ;;
+    -h|--help)                 echo "$USAGE"; exit 0 ;;
+    *) echo "Unknown argument: $arg" >&2; echo "$USAGE" >&2; exit 1 ;;
+  esac
+done
+
+# --- Render (if requested) --------------------------------------------------
+
+if [ "$RENDER_REQUESTED" = true ]; then
+  "${SCRIPT_DIR}/render" --out="${CONFIG_DIR}" ${RENDER_ARGS[@]+"${RENDER_ARGS[@]}"}
+  echo
+fi
+
+# --- Validate config dir + load context ------------------------------------
+
+[ -d "${CONFIG_DIR}" ] || fail "config dir not found: ${CONFIG_DIR} (run bin/render first, or pass --from-tf=<dir> to render automatically)"
+[ -f "${CONFIG_DIR}/manifest.json" ] || fail "${CONFIG_DIR} doesn't look like a rendered config dir (no manifest.json) — run bin/render or pass --from-tf"
+[ -f "${CONFIG_DIR}/tokonoma.values.yaml" ] || fail "${CONFIG_DIR}/tokonoma.values.yaml missing — re-run bin/render"
+
+CONFIG_DIR="$(cd "${CONFIG_DIR}" && pwd)"
+
+read -r CTX_CUSTOMER CTX_CLUSTER CTX_REGION CTX_NAMESPACE CTX_RELEASE CTX_VERSION \
+  CTX_TELEMETRY CTX_AUTH_PROVIDER CTX_MCP_DOMAIN < <(
+  python3 -c "
+import json
+m = json.load(open('${CONFIG_DIR}/manifest.json'))
+c = m.get('context', {})
+print(
+    c.get('customer',''), c.get('cluster_name',''), c.get('cluster_region',''),
+    c.get('namespace','tokonoma'), c.get('release_name','tokonoma'),
+    c.get('chart_version',''), 'true' if c.get('telemetry_platform') else 'false',
+    c.get('auth_provider','none'), c.get('mcp_domain',''),
+)
+"
+)
+[ -n "${CTX_CLUSTER}" ] || fail "manifest.json missing context.cluster_name"
+[ -n "${CTX_REGION}" ]  || fail "manifest.json missing context.cluster_region"
+[ -n "${CTX_VERSION}" ] || fail "manifest.json missing context.chart_version"
+
+if [ "$RENDER_REQUESTED" = false ]; then
+  warn_if_public_mcp_open "${CTX_MCP_DOMAIN}" "${CTX_AUTH_PROVIDER}"
+fi
+
+OVERLAY_ARG=()
+[ -f "${CONFIG_DIR}/tokonoma.overlay.yaml" ] && OVERLAY_ARG=(-f "${CONFIG_DIR}/tokonoma.overlay.yaml")
+
+# --- Deploy -----------------------------------------------------------------
+
+log_init deploy "${CTX_CLUSTER}"
+
+printf '%bDeploying Tokonoma (all-in-one chart)%b\n' "${_C_B}" "${_C_0}"
+printf "  Customer:   %s\n" "${CTX_CUSTOMER}"
+printf "  Cluster:    %s\n" "${CTX_CLUSTER}"
+printf "  Region:     %s\n" "${CTX_REGION}"
+printf "  Namespace:  %s\n" "${CTX_NAMESPACE}"
+printf "  Release:    %s\n" "${CTX_RELEASE}"
+printf "  Chart:      tokonoma %s\n" "${CTX_VERSION}"
+printf "  Telemetry:  %s\n" "${CTX_TELEMETRY}"
+printf "  Config:     %s\n" "${CONFIG_DIR}"
+
+step "1/2" "Cluster access"
+# Private kubeconfig for this run only. Writing to ~/.kube/config would also move
+# its current-context, redirecting every other kubectl user on the machine that
+# follows it (e.g. an eval sweep mid-run) onto this cluster.
+DEPLOY_KUBECONFIG="$(mktemp "${TMPDIR:-/tmp}/tokonoma-deploy-kubeconfig.XXXXXX")"
+_deploy_on_exit() { local rc=$?; rm -f "${DEPLOY_KUBECONFIG}"; _log_on_exit "${rc}"; }
+trap _deploy_on_exit EXIT   # replaces log_init's trap, so it chains _log_on_exit
+export KUBECONFIG="${DEPLOY_KUBECONFIG}"
+quiet aws eks update-kubeconfig --name "${CTX_CLUSTER}" --region "${CTX_REGION}" \
+  --kubeconfig "${DEPLOY_KUBECONFIG}"
+ok "cluster credentials loaded (your kubeconfig is untouched)"
+
+if [ "$SKIP_NAMESPACE_CHECK" = false ]; then
+  if ! kubectl get ns "${CTX_NAMESPACE}" >/dev/null 2>&1; then
+    fail "namespace '${CTX_NAMESPACE}' not found — did you run terraform apply on the platform module?"
+  fi
+  ok "namespace ${CTX_NAMESPACE} present"
+fi
+
+step "2/2" "Helm release ${CTX_RELEASE}"
+# The chart is on a public ECR (anonymous pulls work), but a stale `helm
+# registry login` cached from another flow makes helm send an expired token and
+# ECR rejects with 403. Clear any cached creds so the pull is anonymous.
+helm registry logout public.ecr.aws >/dev/null 2>&1 || true
+
+quiet helm upgrade --install "${CTX_RELEASE}" "${OCI_CHART}" \
+  --version "${CTX_VERSION}" \
+  -n "${CTX_NAMESPACE}" \
+  -f "${CONFIG_DIR}/tokonoma.values.yaml" \
+  ${OVERLAY_ARG[@]+"${OVERLAY_ARG[@]}"} \
+  --wait --timeout="${HELM_TIMEOUT}"
+ok "tokonoma chart applied (chart ${CTX_VERSION})"
+
+# --- Done -------------------------------------------------------------------
+
+printf '\n%b%bDeployment complete%b\n' "${_C_B}" "${_C_G}" "${_C_0}"
+printf "  Cluster:    %s\n" "${CTX_CLUSTER}"
+printf "  Namespace:  %s\n" "${CTX_NAMESPACE}"
+printf "  Log:        %s\n" "${LOG_FILE}"
+printf "\n  Pod status:\n"
+kubectl get pods -n "${CTX_NAMESPACE}" | sed "s/^/    /"

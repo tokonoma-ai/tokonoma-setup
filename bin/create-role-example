@@ -1,0 +1,525 @@
+#!/bin/bash
+# === Tokonoma IAM role setup ===
+#
+# Creates, updates, or revokes the cross-account IAM role that Tokonoma uses
+# to deploy and operate your dedicated telemetry stack inside your AWS account
+# (BYOC). All AWS calls Tokonoma makes on your infrastructure run under this
+# role; your data never leaves your account.
+#
+# Run this script ONCE in the AWS account you've dedicated to Tokonoma.
+# You must have IAM permissions to create roles and attach policies.
+#
+# -----------------------------------------------------------------------------
+# Permission modes
+# -----------------------------------------------------------------------------
+#
+# Default (no flag):
+#   Attaches the AWS-managed PowerUserAccess + IAMFullAccess policies. This is
+#   broad but excludes account-level IAM user/password/billing management.
+#   Simplest to set up; equivalent in practice to the fine-grained policy for
+#   our provisioning needs.
+#
+# --strict:
+#   Attaches a granular inline policy (TokonomaDeploymentSupport) scoped to
+#   exactly the services Tokonoma's setup uses: EKS, EC2/VPC, IAM (for IRSA
+#   and OIDC provider), CloudFormation (eksctl), S3, ACM, Route53, Cognito,
+#   AutoScaling, ELB, Logs, KMS. Review the POLICY_DOCUMENT below before use.
+#
+# --ip <cidr>:
+#   Only meaningful with --strict. Adds a SourceIp condition to every
+#   statement in the inline policy — the role can only be used from the
+#   given CIDR. Tokonoma will give you our egress IP if you want this.
+#
+# --revoke:
+#   Deletes the role and any policies this script attached. Use when
+#   offboarding from Tokonoma.
+#
+# -----------------------------------------------------------------------------
+# External ID (confused-deputy protection)
+# -----------------------------------------------------------------------------
+#
+# Export EXTERNAL_ID before running (except with --revoke). This is a shared
+# secret that only you and Tokonoma should know — Tokonoma must supply it on
+# every AssumeRole call, so a third party who learns the role ARN alone can't
+# assume the role.
+#
+#   EXTERNAL_ID=$(openssl rand -hex 16)
+#   echo "$EXTERNAL_ID"   # save — you'll send this to Tokonoma
+#
+# Rules: generate randomly, never reuse across customers, share with Tokonoma
+# out of band (not over a public API). Tokonoma stores it in our secrets
+# manager alongside your account config.
+#
+# -----------------------------------------------------------------------------
+# Usage
+# -----------------------------------------------------------------------------
+#
+#   EXTERNAL_ID=<secret> ./create-role-example                 # broad mode
+#   EXTERNAL_ID=<secret> ./create-role-example --strict        # granular
+#   EXTERNAL_ID=<secret> ./create-role-example --strict --ip 203.0.113.10/32
+#   ./create-role-example --revoke                             # tear down
+#
+# After success, send Tokonoma the role ARN (printed at the end) and the
+# External ID via your out-of-band channel.
+#
+set -euo pipefail
+export AWS_PAGER=""
+
+# -----------------------------------------------------------------------------
+# Config
+# -----------------------------------------------------------------------------
+
+TOKONOMA_ACCOUNT="853962316687"
+ROLE_NAME="TokonomaDeploymentAccess"
+POLICY_NAME="TokonomaDeploymentSupport"
+STRICT_MODE=false
+REVOKE_MODE=false
+SOURCE_IP_CIDR=""
+
+# -----------------------------------------------------------------------------
+# Argument parsing
+# -----------------------------------------------------------------------------
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --strict) STRICT_MODE=true;  shift ;;
+    --revoke) REVOKE_MODE=true;  shift ;;
+    --ip)     SOURCE_IP_CIDR="$2"; shift 2 ;;
+    -h|--help) sed -n '2,/^set -/p' "$0" | sed 's/^# \{0,1\}//;/^set -/d'; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; exit 1 ;;
+  esac
+done
+
+if [ "$REVOKE_MODE" = false ] && [ -z "${EXTERNAL_ID:-}" ]; then
+  echo "ERROR: EXTERNAL_ID is not set."
+  echo
+  echo "Generate a random secret and share it with Tokonoma out of band:"
+  echo "  EXTERNAL_ID=\$(openssl rand -hex 16)"
+  echo "  echo \$EXTERNAL_ID"
+  echo
+  echo "Then re-run:"
+  echo "  EXTERNAL_ID=\$EXTERNAL_ID $0 $*"
+  exit 1
+fi
+
+if [ -n "$SOURCE_IP_CIDR" ] && [ "$STRICT_MODE" = false ]; then
+  echo "ERROR: --ip is only meaningful with --strict." >&2
+  exit 1
+fi
+
+# -----------------------------------------------------------------------------
+# Trust policy
+# -----------------------------------------------------------------------------
+
+TRUST_POLICY_DOCUMENT='{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Sid": "TokonomaAssume",
+    "Effect": "Allow",
+    "Principal": { "AWS": "arn:aws:iam::'"$TOKONOMA_ACCOUNT"':root" },
+    "Action": "sts:AssumeRole",
+    "Condition": {
+      "StringEquals": { "sts:ExternalId": "'"${EXTERNAL_ID:-}"'" }
+    }
+  }]
+}'
+
+# -----------------------------------------------------------------------------
+# Strict-mode inline policy
+# -----------------------------------------------------------------------------
+
+if [ -n "$SOURCE_IP_CIDR" ]; then
+  IP_CONDITION=',"Condition":{"IpAddress":{"aws:SourceIp":"'"$SOURCE_IP_CIDR"'"}}'
+else
+  IP_CONDITION=""
+fi
+
+TOKONOMA_POLICY_DOCUMENT='{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "TokonomaReadOnly",
+      "Effect": "Allow",
+      "Action": [
+        "iam:GetOpenIDConnectProvider",
+        "iam:GetPolicy",
+        "iam:GetPolicyVersion",
+        "iam:GetRole",
+        "iam:GetRolePolicy",
+        "iam:ListAttachedRolePolicies",
+        "iam:ListInstanceProfilesForRole",
+        "iam:ListOpenIDConnectProviders",
+        "iam:ListPolicyVersions",
+        "iam:ListRolePolicies",
+        "iam:ListRoles",
+        "acm:DescribeCertificate",
+        "acm:ListCertificates",
+        "acm:ListTagsForCertificate",
+        "autoscaling:DescribeAutoScalingGroups",
+        "autoscaling:DescribeLaunchConfigurations",
+        "autoscaling:DescribeScalingActivities",
+        "autoscaling:DescribeTags",
+        "cloudformation:DescribeStacks",
+        "cloudformation:DescribeStackEvents",
+        "cloudformation:DescribeStackResource",
+        "cloudformation:DescribeStackResources",
+        "cloudformation:GetTemplate",
+        "cloudformation:GetTemplateSummary",
+        "cloudformation:ListStacks",
+        "cloudformation:ListStackResources",
+        "cognito-idp:DescribeResourceServer",
+        "cognito-idp:DescribeUserPool",
+        "cognito-idp:DescribeUserPoolClient",
+        "cognito-idp:DescribeUserPoolDomain",
+        "cognito-idp:ListResourceServers",
+        "cognito-idp:ListUserPools",
+        "cognito-idp:ListUserPoolClients",
+        "ec2:DescribeAccountAttributes",
+        "ec2:DescribeAddresses",
+        "ec2:DescribeAddressesAttribute",
+        "ec2:DescribeAvailabilityZones",
+        "ec2:DescribeFlowLogs",
+        "ec2:DescribeImages",
+        "ec2:DescribeInstances",
+        "ec2:DescribeInstanceTypes",
+        "ec2:DescribeInternetGateways",
+        "ec2:DescribeKeyPairs",
+        "ec2:DescribeLaunchTemplates",
+        "ec2:DescribeLaunchTemplateVersions",
+        "ec2:DescribeManagedPrefixLists",
+        "ec2:DescribeNatGateways",
+        "ec2:DescribeNetworkAcls",
+        "ec2:DescribeNetworkInterfaces",
+        "ec2:DescribeRouteTables",
+        "ec2:DescribeSecurityGroups",
+        "ec2:DescribeSecurityGroupRules",
+        "ec2:DescribeSubnets",
+        "ec2:DescribeTags",
+        "ec2:DescribeVolumes",
+        "ec2:DescribeVpcs",
+        "ec2:DescribeVpcAttribute",
+        "ec2:DescribeVpcEndpoints",
+        "eks:DescribeAccessEntry",
+        "eks:DescribeAddon",
+        "eks:DescribeAddonVersions",
+        "eks:DescribeCluster",
+        "eks:DescribeNodegroup",
+        "eks:DescribeUpdate",
+        "eks:ListAddons",
+        "eks:ListAssociatedAccessPolicies",
+        "eks:ListClusters",
+        "eks:ListNodegroups",
+        "elasticloadbalancing:DescribeListeners",
+        "elasticloadbalancing:DescribeLoadBalancers",
+        "elasticloadbalancing:DescribeRules",
+        "elasticloadbalancing:DescribeTags",
+        "elasticloadbalancing:DescribeTargetGroups",
+        "kms:DescribeKey",
+        "kms:ListAliases",
+        "logs:DescribeLogGroups",
+        "logs:ListTagsForResource",
+        "route53:GetChange",
+        "route53:GetHostedZone",
+        "route53:ListHostedZones",
+        "route53:ListResourceRecordSets",
+        "route53:ListTagsForResource",
+        "s3:GetAccelerateConfiguration",
+        "s3:GetBucketAcl",
+        "s3:GetBucketCORS",
+        "s3:GetBucketLogging",
+        "s3:GetBucketObjectLockConfiguration",
+        "s3:GetBucketPolicy",
+        "s3:GetBucketPublicAccessBlock",
+        "s3:GetBucketRequestPayment",
+        "s3:GetBucketTagging",
+        "s3:GetBucketVersioning",
+        "s3:GetBucketWebsite",
+        "s3:GetEncryptionConfiguration",
+        "s3:GetLifecycleConfiguration",
+        "s3:GetObject",
+        "s3:GetReplicationConfiguration",
+        "s3:ListAllMyBuckets",
+        "s3:ListBucket",
+        "sts:GetCallerIdentity"
+      ],
+      "Resource": "*"'"$IP_CONDITION"'
+    },
+    {
+      "Sid": "TokonomaProvisionCreate",
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateOpenIDConnectProvider",
+        "iam:CreatePolicy",
+        "iam:CreatePolicyVersion",
+        "iam:CreateRole",
+        "iam:PassRole",
+        "iam:PutRolePolicy",
+        "acm:RequestCertificate",
+        "autoscaling:CreateAutoScalingGroup",
+        "autoscaling:CreateLaunchConfiguration",
+        "autoscaling:CreateOrUpdateTags",
+        "autoscaling:SuspendProcesses",
+        "autoscaling:ResumeProcesses",
+        "cloudformation:CreateStack",
+        "cloudformation:CreateChangeSet",
+        "cognito-idp:CreateResourceServer",
+        "cognito-idp:CreateUserPool",
+        "cognito-idp:CreateUserPoolClient",
+        "cognito-idp:CreateUserPoolDomain",
+        "ec2:AllocateAddress",
+        "ec2:AssociateAddress",
+        "ec2:AttachInternetGateway",
+        "ec2:CreateInternetGateway",
+        "ec2:CreateLaunchTemplate",
+        "ec2:CreateLaunchTemplateVersion",
+        "ec2:CreateNatGateway",
+        "ec2:CreateNetworkAclEntry",
+        "ec2:CreateRoute",
+        "ec2:CreateRouteTable",
+        "ec2:CreateSecurityGroup",
+        "ec2:CreateSubnet",
+        "ec2:CreateVolume",
+        "ec2:CreateVpc",
+        "ec2:CreateVpcEndpoint",
+        "ec2:RunInstances",
+        "eks:CreateAccessEntry",
+        "eks:CreateAddon",
+        "eks:CreateCluster",
+        "eks:CreateNodegroup",
+        "kms:CreateAlias",
+        "kms:CreateKey",
+        "logs:CreateLogGroup",
+        "route53:ChangeResourceRecordSets",
+        "s3:CreateBucket",
+        "s3:PutBucketVersioning",
+        "s3:PutObject"
+      ],
+      "Resource": "*"'"$IP_CONDITION"'
+    },
+    {
+      "Sid": "TokonomaProvisionUpdate",
+      "Effect": "Allow",
+      "Action": [
+        "iam:AttachRolePolicy",
+        "iam:SetDefaultPolicyVersion",
+        "iam:TagOpenIDConnectProvider",
+        "iam:TagPolicy",
+        "iam:TagRole",
+        "iam:UpdateAssumeRolePolicy",
+        "acm:AddTagsToCertificate",
+        "autoscaling:UpdateAutoScalingGroup",
+        "cloudformation:UpdateStack",
+        "cloudformation:ExecuteChangeSet",
+        "cognito-idp:UpdateResourceServer",
+        "cognito-idp:UpdateUserPool",
+        "cognito-idp:UpdateUserPoolClient",
+        "ec2:AssociateRouteTable",
+        "ec2:AuthorizeSecurityGroupEgress",
+        "ec2:AuthorizeSecurityGroupIngress",
+        "ec2:AttachVolume",
+        "ec2:CreateTags",
+        "ec2:ModifySubnetAttribute",
+        "ec2:ModifyVpcAttribute",
+        "eks:AssociateAccessPolicy",
+        "eks:TagResource",
+        "eks:UpdateAddon",
+        "eks:UpdateClusterConfig",
+        "eks:UpdateClusterVersion",
+        "eks:UpdateNodegroupConfig",
+        "eks:UpdateNodegroupVersion",
+        "kms:PutKeyPolicy",
+        "kms:TagResource",
+        "logs:PutRetentionPolicy",
+        "logs:TagResource",
+        "route53:ChangeTagsForResource",
+        "s3:PutBucketPolicy",
+        "s3:PutBucketPublicAccessBlock",
+        "s3:PutBucketTagging",
+        "s3:PutEncryptionConfiguration",
+        "s3:PutLifecycleConfiguration"
+      ],
+      "Resource": "*"'"$IP_CONDITION"'
+    },
+    {
+      "Sid": "TokonomaProvisionDelete",
+      "Effect": "Allow",
+      "Action": [
+        "iam:DeleteOpenIDConnectProvider",
+        "iam:DeletePolicy",
+        "iam:DeletePolicyVersion",
+        "iam:DeleteRole",
+        "iam:DeleteRolePolicy",
+        "iam:DetachRolePolicy",
+        "acm:DeleteCertificate",
+        "autoscaling:DeleteAutoScalingGroup",
+        "autoscaling:DeleteLaunchConfiguration",
+        "autoscaling:DeleteTags",
+        "cloudformation:DeleteStack",
+        "cognito-idp:DeleteResourceServer",
+        "cognito-idp:DeleteUserPool",
+        "cognito-idp:DeleteUserPoolClient",
+        "cognito-idp:DeleteUserPoolDomain",
+        "ec2:DeleteInternetGateway",
+        "ec2:DeleteLaunchTemplate",
+        "ec2:DeleteNatGateway",
+        "ec2:DeleteNetworkAclEntry",
+        "ec2:DeleteRoute",
+        "ec2:DeleteRouteTable",
+        "ec2:DeleteSecurityGroup",
+        "ec2:DeleteSubnet",
+        "ec2:DeleteVolume",
+        "ec2:DeleteVpc",
+        "ec2:DetachInternetGateway",
+        "ec2:DetachVolume",
+        "ec2:DisassociateAddress",
+        "ec2:DisassociateRouteTable",
+        "ec2:ReleaseAddress",
+        "ec2:RevokeSecurityGroupEgress",
+        "ec2:RevokeSecurityGroupIngress",
+        "ec2:TerminateInstances",
+        "eks:DeleteAccessEntry",
+        "eks:DeleteAddon",
+        "eks:DeleteCluster",
+        "eks:DeleteNodegroup",
+        "eks:DisassociateAccessPolicy",
+        "kms:DeleteAlias",
+        "logs:DeleteLogGroup",
+        "route53:DeleteHostedZone",
+        "s3:DeleteBucket",
+        "s3:DeleteObject"
+      ],
+      "Resource": "*"'"$IP_CONDITION"'
+    }
+  ]
+}'
+
+# -----------------------------------------------------------------------------
+# Functions
+# -----------------------------------------------------------------------------
+
+get_user_consent() {
+  echo "AWS environment:"
+  aws sts get-caller-identity
+  echo
+  echo "This script will perform the following actions in your AWS account:"
+  echo "  1. Create (or update) IAM role '$ROLE_NAME'"
+  if [ "$STRICT_MODE" = true ]; then
+    echo "  2. Attach granular inline policy '$POLICY_NAME'"
+    if [ -n "$SOURCE_IP_CIDR" ]; then
+      echo "     (scoped to source IP $SOURCE_IP_CIDR)"
+    fi
+  else
+    echo "  2. Attach managed policies PowerUserAccess and IAMFullAccess"
+  fi
+  echo "  3. Configure trust so only Tokonoma account $TOKONOMA_ACCOUNT can assume it"
+  echo "     (gated on your External ID)"
+  echo
+  read -p "Proceed? (y/n): " consent
+  case $consent in
+    [Yy]*) ;;
+    *) echo "Cancelled."; exit 1;;
+  esac
+}
+
+create_or_update_role() {
+  if aws iam get-role --role-name "$ROLE_NAME" >/dev/null 2>&1; then
+    echo "Role '$ROLE_NAME' exists — updating trust policy..."
+    aws iam update-assume-role-policy \
+      --role-name "$ROLE_NAME" \
+      --policy-document "$TRUST_POLICY_DOCUMENT"
+  else
+    echo "Creating IAM role '$ROLE_NAME'..."
+    aws iam create-role \
+      --role-name "$ROLE_NAME" \
+      --assume-role-policy-document "$TRUST_POLICY_DOCUMENT" \
+      --description "Tokonoma cross-account deployment and operations access" \
+      >/dev/null
+  fi
+}
+
+attach_policies() {
+  if [ "$STRICT_MODE" = true ]; then
+    echo "Detaching broad managed policies if present..."
+    aws iam detach-role-policy --role-name "$ROLE_NAME" \
+      --policy-arn arn:aws:iam::aws:policy/PowerUserAccess 2>/dev/null || true
+    aws iam detach-role-policy --role-name "$ROLE_NAME" \
+      --policy-arn arn:aws:iam::aws:policy/IAMFullAccess 2>/dev/null || true
+    echo "Attaching granular inline policy '$POLICY_NAME'..."
+    # Use a tempfile to avoid command-line length limits.
+    TMP_POLICY=$(mktemp)
+    printf '%s' "$TOKONOMA_POLICY_DOCUMENT" > "$TMP_POLICY"
+    aws iam put-role-policy \
+      --role-name "$ROLE_NAME" \
+      --policy-name "$POLICY_NAME" \
+      --policy-document "file://$TMP_POLICY"
+    rm -f "$TMP_POLICY"
+  else
+    echo "Removing granular inline policy if present..."
+    aws iam delete-role-policy --role-name "$ROLE_NAME" \
+      --policy-name "$POLICY_NAME" 2>/dev/null || true
+    echo "Attaching PowerUserAccess + IAMFullAccess..."
+    aws iam attach-role-policy --role-name "$ROLE_NAME" \
+      --policy-arn arn:aws:iam::aws:policy/PowerUserAccess
+    aws iam attach-role-policy --role-name "$ROLE_NAME" \
+      --policy-arn arn:aws:iam::aws:policy/IAMFullAccess
+  fi
+}
+
+revoke_role_and_policies() {
+  echo "AWS environment:"
+  aws sts get-caller-identity
+  echo
+  echo "This will perform the following DESTRUCTIVE actions:"
+  echo "  1. Detach PowerUserAccess and IAMFullAccess from '$ROLE_NAME' (if present)"
+  echo "  2. Delete inline policy '$POLICY_NAME' from '$ROLE_NAME' (if present)"
+  echo "  3. Delete IAM role '$ROLE_NAME'"
+  echo
+  read -p "Are you sure? (y/n): " consent
+  case $consent in
+    [Yy]*) ;;
+    *) echo "Cancelled."; exit 1;;
+  esac
+
+  echo "Detaching managed policies..."
+  aws iam detach-role-policy --role-name "$ROLE_NAME" \
+    --policy-arn arn:aws:iam::aws:policy/PowerUserAccess 2>/dev/null || true
+  aws iam detach-role-policy --role-name "$ROLE_NAME" \
+    --policy-arn arn:aws:iam::aws:policy/IAMFullAccess 2>/dev/null || true
+
+  echo "Removing inline policy..."
+  aws iam delete-role-policy --role-name "$ROLE_NAME" \
+    --policy-name "$POLICY_NAME" 2>/dev/null || true
+
+  echo "Deleting role..."
+  aws iam delete-role --role-name "$ROLE_NAME" 2>/dev/null || {
+    echo "Role '$ROLE_NAME' could not be deleted (may not exist or still in use)."
+    exit 1
+  }
+
+  echo
+  echo "Revocation complete. Tokonoma can no longer access your account."
+}
+
+# -----------------------------------------------------------------------------
+# Main
+# -----------------------------------------------------------------------------
+
+if [ "$REVOKE_MODE" = true ]; then
+  revoke_role_and_policies
+  exit 0
+fi
+
+get_user_consent
+create_or_update_role
+attach_policies
+
+ROLE_ARN=$(aws iam get-role --role-name "$ROLE_NAME" --query 'Role.Arn' --output text)
+
+echo
+echo "============================================================================="
+echo "Done. Send Tokonoma the following, via your out-of-band channel:"
+echo
+echo "  Role ARN:    $ROLE_ARN"
+echo "  External ID: $EXTERNAL_ID"
+echo
+echo "============================================================================="

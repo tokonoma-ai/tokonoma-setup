@@ -1,0 +1,4 @@
+interface:
+  display_name: "Tokonoma Onboarding"
+  short_description: "Guide Tokonoma AWS onboarding"
+  default_prompt: "Use $tokonoma-onboarding to walk through a Tokonoma AWS deployment."

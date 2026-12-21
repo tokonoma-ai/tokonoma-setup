@@ -1,0 +1,22 @@
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfplan
+
+# Real tfvars — keep examples
+**/*.tfvars
+!**/*.tfvars.example
+
+# Local backend overrides
+**/backend.local.tf
+
+# Rendered config (output of bin/render). Each customer's cluster has its own;
+# commit it to your deployment repo.
+/config/
+
+# Claude Code local worktrees
+.claude/worktrees/
+
+# local planning docs
+docs/superpowers/

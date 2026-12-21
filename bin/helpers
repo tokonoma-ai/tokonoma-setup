@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Helper functions sourced by bin/deploy, bin/render, and bin/update-index.
+#
+# Status markers:
+#   ok   — already in desired state, no change made this run
+#   new  — created/changed by this run
+#   skip — skipped (declined by --only or not applicable to target)
+#   warn — proceeding despite non-fatal issue
+#   fail — bail out with error (exits 1)
+#
+# Quiet command wrapper:
+#   quiet CMD [ARG...]   Runs CMD with stdout+stderr redirected to $LOG_FILE.
+#                        On failure, dumps the captured output to stderr.
+#
+# Verbose mode (VERBOSE=1 ./bin/deploy): pipes all `quiet` output to the
+# terminal as well as the log.
+#
+# The all-in-one chart pins its own component versions and owns index creation,
+# so the per-component chart pins and index bootstrap that used to live here are
+# gone. What remains is the shared logging/quiet plumbing plus the ad-hoc
+# index helpers used by bin/update-index.
+
+if [ -t 1 ]; then
+  _C_B=$'\e[1m'; _C_G=$'\e[32m'; _C_Y=$'\e[33m'; _C_R=$'\e[31m'; _C_D=$'\e[2m'; _C_0=$'\e[0m'
+else
+  _C_B=; _C_G=; _C_Y=; _C_R=; _C_D=; _C_0=
+fi
+
+log_init() {
+  [ -n "${LOG_FILE:-}" ] && return 0
+  local script_name="${1:?log_init requires a script name}"
+  local tag="${2:-}"
+  local ts; ts="$(date +%Y%m%d-%H%M%S)"
+  LOG_FILE="/tmp/${script_name}${tag:+-${tag}}-${ts}.log"
+  export LOG_FILE
+  : >"${LOG_FILE}"
+  {
+    printf '# %s started at %s\n' "${script_name}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf '# host: %s  user: %s\n' "$(hostname 2>/dev/null || echo ?)" "$(whoami 2>/dev/null || echo ?)"
+    [ -n "${tag}" ] && printf '# tag:  %s\n' "${tag}"
+  } >>"${LOG_FILE}"
+  printf "${_C_D}Log: %s${_C_0}\n" "${LOG_FILE}"
+  trap '_log_on_exit $?' EXIT
+}
+
+_log_on_exit() {
+  local rc="$1"
+  if [ "${rc}" -ne 0 ] && [ -n "${LOG_FILE:-}" ]; then
+    printf "\n${_C_R}Failed (exit %d). Full log: %s${_C_0}\n" "${rc}" "${LOG_FILE}" >&2
+  fi
+}
+
+step() { printf "\n${_C_B}[%s] %s${_C_0}\n" "$1" "$2"; }
+ok()   { printf "  ${_C_G}✓${_C_0} %s\n" "$*"; }
+new()  { printf "  ${_C_G}+${_C_0} %s\n" "$*"; }
+skip() { printf "  ${_C_Y}↷${_C_0} %s\n" "$*"; }
+warn() { printf "  ${_C_Y}!${_C_0} %s\n" "$*"; }
+info() { printf "  ${_C_D}⋯${_C_0} %s\n" "$*"; }
+fail() { printf "  ${_C_R}✗${_C_0} %s\n" "$*" >&2; exit 1; }
+
+warn_if_public_mcp_open() {
+  if [ -n "$1" ] && [ "$2" = "none" ]; then
+    warn "WARNING: Public MCP at $1 may allow unauthenticated access (base mcp.auth.provider is none). Apply enable_cognito = true and re-render, or verify other authentication before deploying." >&2
+  fi
+}
+
+quiet() {
+  local _log="${LOG_FILE:-/dev/null}" _tmp rc=0
+  _tmp=$(mktemp)
+  {
+    printf '\n$ %s\n' "$*"
+  } >>"${_log}"
+  if [ "${VERBOSE:-0}" = "1" ]; then
+    "$@" > >(tee -a "${_tmp}" >&2) 2> >(tee -a "${_tmp}" >&2) || rc=$?
+  else
+    "$@" >"${_tmp}" 2>&1 || rc=$?
+  fi
+  cat "${_tmp}" >>"${_log}"
+  if [ "${rc}" -ne 0 ] && [ "${VERBOSE:-0}" != "1" ]; then
+    printf "${_C_R}command failed (exit %d): %s${_C_0}\n" "${rc}" "$*" >&2
+    cat "${_tmp}" >&2
+  fi
+  rm -f "${_tmp}"
+  return "${rc}"
+}
+
+# The Quickwit searcher pod to run CLI commands against. The all-in-one chart
+# masks Quickwit as toko (quickwit.fullnameOverride), so the searcher
+# StatefulSet pod is toko-searcher-0.
+_QW_POD="toko-searcher-0"
+
+# Returns 0 if the index exists, 1 if not.
+index_exists_in_cluster() {
+  local namespace="$1"
+  local index_id="$2"
+  kubectl exec -n "${namespace}" "${_QW_POD}" -- \
+    quickwit index describe --index "${index_id}" >/dev/null 2>&1
+}
+

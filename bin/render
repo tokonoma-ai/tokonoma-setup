@@ -1,0 +1,338 @@
+#!/usr/bin/env bash
+# Render the Tokonoma platform into a config directory: a single Helm values
+# file (tokonoma.values.yaml) for the all-in-one `tokonoma` chart, with every
+# placeholder resolved from your inputs, plus a manifest.json recording the
+# deploy context. Also prints the `helm upgrade --install` command you'd run —
+# copy it into your terminal, or `bin/deploy --config=<dir>` to apply it.
+#
+# The all-in-one chart bundles every workload: MCP + Postgres + Ollama always,
+# and Quickwit when telemetryPlatform is on. Its self-monitoring collector,
+# Prometheus and Grafana are off by default and this script does not turn them
+# on; enable them in the --values-overrides-dir overlay. This script only
+# produces the values overlay that adapts the chart to a specific cluster; the
+# chart owns the components themselves.
+#
+# Inputs are read in precedence order: CLI flag > env var > terraform output.
+# Pass --from-tf=<dir> to read customer, cluster_name, cluster_region, s3_bucket,
+# attachments_bucket, namespace, cognito_user_pool_id, cognito_domain_prefix,
+# toko_mcp_url, and tokonoma_chart_version from the terraform state in that dir.
+# An index bucket enables telemetry unless --memory-only is set. Use
+# --telemetry to require a bucket and fail if one is missing.
+#
+# Usage:
+#   ./bin/render --from-tf=../infra/tokonoma                              # writes ./config
+#   ./bin/render --from-tf=. --out=../deployments/acme/config    # custom output
+#   ./bin/render --from-tf=. --memory-only                               # no telemetry stack
+#   ./bin/render --customer=acme --cluster=acme --region=us-west-2 \
+#                --s3-bucket=acme-tokonoma-indexes \
+#                --attachments-bucket=acme-tokonoma-attachments \
+#                --chart-version=0.49.1
+#
+# Per-cluster value overlay:
+#   --values-overrides-dir=<dir> looks for a `tokonoma.values.yaml` in that
+#   directory and copies it into the output as `tokonoma.overlay.yaml`. The
+#   printed helm command picks it up via a second -f (applied last, so it wins).
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# shellcheck source=helpers
+source "${SCRIPT_DIR}/helpers"
+
+# --- Parse arguments --------------------------------------------------------
+
+OUT="./config"
+TF_DIR=""
+CUSTOMER="${CUSTOMER:-}"
+CLUSTER_NAME="${CLUSTER_NAME:-}"
+AWS_REGION="${AWS_REGION:-}"
+S3_BUCKET="${S3_BUCKET:-}"
+ATTACHMENTS_BUCKET="${ATTACHMENTS_BUCKET:-}"
+NAMESPACE="${NAMESPACE:-}"
+COGNITO_USER_POOL_ID="${COGNITO_USER_POOL_ID:-}"
+COGNITO_DOMAIN_PREFIX="${COGNITO_DOMAIN_PREFIX:-}"
+MCP_DOMAIN="${TOKO_MCP_DOMAIN:-}"
+CHART_VERSION="${TOKONOMA_CHART_VERSION:-}"
+MCP_IMAGE_TAG="${TOKO_MCP_IMAGE_TAG:-}"
+GOOGLE_SAML_CONFIG="${TOKO_GOOGLE_SAML_CONFIG:-}"
+STORAGE_CLASS="${STORAGE_CLASS:-gp3}"
+RELEASE_NAME="${RELEASE_NAME:-tokonoma}"
+VALUES_OVERRIDES_DIR=""
+MEMORY_ONLY=false
+TELEMETRY=false
+
+USAGE="Usage: $0 [--out=<dir>] [--from-tf=<dir>] [--customer=<name>] [--cluster=<name>] [--region=<aws-region>] [--s3-bucket=<bucket>] [--attachments-bucket=<bucket>] [--namespace=<ns>] [--cognito-user-pool-id=<id>] [--cognito-domain-prefix=<prefix>] [--mcp-domain=<domain>] [--chart-version=<version>] [--mcp-image-tag=<tag>] [--storage-class=<class>] [--release-name=<name>] [--values-overrides-dir=<dir>] [--memory-only | --telemetry]   (default --out is ./config)"
+
+for arg in "$@"; do
+  case "$arg" in
+    --out=*)                   OUT="${arg#--out=}" ;;
+    --from-tf=*)               TF_DIR="${arg#--from-tf=}" ;;
+    --customer=*)              CUSTOMER="${arg#--customer=}" ;;
+    --cluster=*)               CLUSTER_NAME="${arg#--cluster=}" ;;
+    --region=*)                AWS_REGION="${arg#--region=}" ;;
+    --s3-bucket=*)             S3_BUCKET="${arg#--s3-bucket=}" ;;
+    --attachments-bucket=*)    ATTACHMENTS_BUCKET="${arg#--attachments-bucket=}" ;;
+    --namespace=*)             NAMESPACE="${arg#--namespace=}" ;;
+    --cognito-user-pool-id=*)  COGNITO_USER_POOL_ID="${arg#--cognito-user-pool-id=}" ;;
+    --cognito-domain-prefix=*) COGNITO_DOMAIN_PREFIX="${arg#--cognito-domain-prefix=}" ;;
+    --mcp-domain=*)            MCP_DOMAIN="${arg#--mcp-domain=}" ;;
+    --chart-version=*)         CHART_VERSION="${arg#--chart-version=}" ;;
+    --mcp-image-tag=*)         MCP_IMAGE_TAG="${arg#--mcp-image-tag=}" ;;
+    --storage-class=*)         STORAGE_CLASS="${arg#--storage-class=}" ;;
+    --release-name=*)          RELEASE_NAME="${arg#--release-name=}" ;;
+    --values-overrides-dir=*)  VALUES_OVERRIDES_DIR="${arg#--values-overrides-dir=}" ;;
+    --memory-only)             MEMORY_ONLY=true ;;
+    --telemetry)               TELEMETRY=true ;;
+    -h|--help)                 echo "$USAGE"; exit 0 ;;
+    *) echo "Unknown argument: $arg" >&2; echo "$USAGE" >&2; exit 1 ;;
+  esac
+done
+
+if [ "${MEMORY_ONLY}" = true ] && [ "${TELEMETRY}" = true ]; then
+  fail "Choose either --memory-only or --telemetry"
+fi
+
+if [ -n "${VALUES_OVERRIDES_DIR}" ] && [ ! -d "${VALUES_OVERRIDES_DIR}" ]; then
+  fail "--values-overrides-dir=${VALUES_OVERRIDES_DIR} is not a directory"
+fi
+
+# --- Resolve inputs from terraform output -----------------------------------
+
+tf_outputs() {
+  local raw_file json_file err_file
+  raw_file="$(mktemp)"
+  json_file="$(mktemp)"
+  err_file="$(mktemp)"
+  trap 'rm -f "${raw_file:-}" "${json_file:-}" "${err_file:-}"' RETURN
+
+  if ! terraform -chdir="${TF_DIR}" output -json >"${raw_file}" 2>"${err_file}"; then
+    fail "failed to read terraform outputs from ${TF_DIR}: $(<"${err_file}")"
+  fi
+
+  # Strip any warning preamble terraform may emit on stdout before the JSON.
+  awk 'BEGIN{seen=0} /^[[:space:]]*\{/ {seen=1} seen {print}' "${raw_file}" > "${json_file}"
+  if [ ! -s "${json_file}" ]; then
+    fail "failed to parse terraform outputs from ${TF_DIR}: no JSON object found"
+  fi
+
+  if ! python3 -c "import json,sys; json.load(open(sys.argv[1]))" "${json_file}" >/dev/null 2>&1; then
+    fail "failed to parse terraform outputs from ${TF_DIR}: invalid JSON payload"
+  fi
+
+  _TF_OUTPUTS_JSON="$(<"${json_file}")"
+}
+
+tf_get() {
+  local name="$1"
+  printf '%s' "${_TF_OUTPUTS_JSON}" | python3 -c "
+import json, sys
+name = sys.argv[1]
+outputs = json.load(sys.stdin)
+entry = outputs.get(name)
+value = entry.get('value') if isinstance(entry, dict) else None
+if value is None:
+    print('')
+elif isinstance(value, (dict, list)):
+    print(json.dumps(value))
+else:
+    print(value)
+" "${name}"
+}
+
+if [ -n "${TF_DIR}" ]; then
+  command -v terraform >/dev/null 2>&1 || fail "'terraform' not on PATH but --from-tf=${TF_DIR} given"
+  command -v python3 >/dev/null 2>&1 || fail "python3 not on PATH (used to parse terraform output)"
+  [ -d "${TF_DIR}" ] || fail "--from-tf=${TF_DIR} is not a directory"
+
+  # Read once so an output error cannot be mistaken for a missing bucket.
+  tf_outputs
+  : "${CUSTOMER:=$(tf_get customer)}"
+  : "${CLUSTER_NAME:=$(tf_get cluster_name)}"
+  : "${AWS_REGION:=$(tf_get cluster_region)}"
+  : "${S3_BUCKET:=$(tf_get s3_bucket)}"
+  : "${ATTACHMENTS_BUCKET:=$(tf_get attachments_bucket)}"
+  : "${NAMESPACE:=$(tf_get namespace)}"
+  : "${COGNITO_USER_POOL_ID:=$(tf_get cognito_user_pool_id)}"
+  : "${COGNITO_DOMAIN_PREFIX:=$(tf_get cognito_domain_prefix)}"
+  : "${CHART_VERSION:=$(tf_get tokonoma_chart_version)}"
+  : "${GOOGLE_SAML_CONFIG:=$(tf_get google_saml_config)}"
+
+  if [ -z "${MCP_DOMAIN}" ]; then
+    _url=$(tf_get toko_mcp_url)
+    [ -n "${_url}" ] && MCP_DOMAIN="${_url#https://}"
+  fi
+fi
+
+: "${NAMESPACE:=tokonoma}"
+
+[ -z "${CUSTOMER}" ]       && fail "customer not set — pass --customer or --from-tf"
+[ -z "${CLUSTER_NAME}" ]   && fail "cluster name not set — pass --cluster or --from-tf"
+[ -z "${AWS_REGION}" ]     && fail "AWS region not set — pass --region or --from-tf"
+[ -z "${CHART_VERSION}" ]  && fail "chart version not set — declare tokonoma_chart_version in your root module (read via --from-tf), or pass --chart-version"
+
+if [ "${TELEMETRY}" = true ] && [ -z "${S3_BUCKET}" ]; then
+  fail "--telemetry requires an index bucket. Apply enable_telemetry = true and use --from-tf, or pass --s3-bucket."
+fi
+if [ "${MEMORY_ONLY}" = false ] && [ -n "${S3_BUCKET}" ]; then
+  TELEMETRY=true
+fi
+
+# Cognito needs both a pool and a public domain. SAML and Helm overrides
+# are configured separately, so we can only check the base provider here.
+AUTH_PROVIDER="none"
+if [ -n "${COGNITO_USER_POOL_ID}" ] && [ -n "${MCP_DOMAIN}" ]; then
+  AUTH_PROVIDER="cognito"
+  : "${COGNITO_DOMAIN_PREFIX:=toko-mcp-${CUSTOMER}}"
+fi
+warn_if_public_mcp_open "${MCP_DOMAIN}" "${AUTH_PROVIDER}"
+
+# --- Output dir setup -------------------------------------------------------
+
+mkdir -p "${OUT}"
+OUT="$(cd "${OUT}" && pwd)"
+
+printf '%bRendering Tokonoma config (all-in-one chart)%b\n' "${_C_B}" "${_C_0}"
+printf "  Customer:     %s\n" "${CUSTOMER}"
+printf "  Cluster:      %s\n" "${CLUSTER_NAME}"
+printf "  Region:       %s\n" "${AWS_REGION}"
+printf "  Namespace:    %s\n" "${NAMESPACE}"
+printf "  Release:      %s\n" "${RELEASE_NAME}"
+printf "  Chart:        tokonoma %s\n" "${CHART_VERSION}"
+printf "  Telemetry:    %s\n" "${TELEMETRY}"
+printf "  Auth:         %s\n" "${AUTH_PROVIDER}"
+[ "${TELEMETRY}" = "true" ] && printf "  Index bucket: %s\n" "${S3_BUCKET}"
+printf "  Attachments:  %s\n" "${ATTACHMENTS_BUCKET:-off}"
+printf "  StorageClass: %s\n" "${STORAGE_CLASS}"
+[ -n "${MCP_IMAGE_TAG}" ] && printf "  MCP image:    %s (override)\n" "${MCP_IMAGE_TAG}"
+[ -n "${MCP_DOMAIN}" ]    && printf "  MCP domain:   %s\n" "${MCP_DOMAIN}"
+printf "  Output:       %s\n\n" "${OUT}"
+
+# --- Render tokonoma.values.yaml --------------------------------------------
+
+VALUES="${OUT}/tokonoma.values.yaml"
+step "values" "writing"
+
+{
+  printf '# Rendered by bin/render for the all-in-one tokonoma chart. Feeds\n'
+  printf '# `helm upgrade --install %s oci://public.ecr.aws/tokonoma/charts/tokonoma`.\n' "${RELEASE_NAME}"
+  printf '# Terraform manages the cluster, namespace, %s StorageClass and optional infrastructure.\n\n' "${STORAGE_CLASS}"
+
+  printf 'telemetryPlatform: %s\n\n' "${TELEMETRY}"
+
+  printf 'mcp:\n'
+  [ -n "${MCP_IMAGE_TAG}" ] && printf '  image:\n    tag: %s\n' "${MCP_IMAGE_TAG}"
+  [ -n "${MCP_DOMAIN}" ]    && printf '  domain: %s\n' "${MCP_DOMAIN}"
+  printf '  auth:\n'
+  printf '    provider: %s\n' "${AUTH_PROVIDER}"
+  if [ "${AUTH_PROVIDER}" = "cognito" ]; then
+    printf '    cognito:\n'
+    printf '      userPoolId: %s\n' "${COGNITO_USER_POOL_ID}"
+    printf '      region: %s\n' "${AWS_REGION}"
+    printf '      domainPrefix: %s\n' "${COGNITO_DOMAIN_PREFIX}"
+  fi
+  if [ -n "${GOOGLE_SAML_CONFIG}" ] && [ "${GOOGLE_SAML_CONFIG}" != "null" ]; then
+    # JSON is valid YAML. Keeping the Terraform object on one line preserves
+    # IdP certificate newlines without shell/YAML escaping.
+    printf '    saml: %s\n' "${GOOGLE_SAML_CONFIG}"
+  fi
+  if [ "${TELEMETRY}" = "true" ]; then
+    printf '  telemetry:\n    customer: %s\n' "${CUSTOMER}"
+    # The chart derives the logs and traces indexes from the customer name but
+    # not the inventory index, which otherwise defaults to the self-monitoring
+    # otel-k8s-inventory. Point the MCP at the <customer>-k8s-inventory index
+    # created below, which gen-otel-values' collector writes to. Helm replaces
+    # lists rather than merging them, so an mcp.extraEnv in the overlay must
+    # repeat this entry.
+    printf '  extraEnv:\n'
+    printf '    - name: DEFAULT_K8S_INVENTORY_INDEX\n'
+    printf '      value: %s-k8s-inventory\n' "${CUSTOMER}"
+  fi
+  # Attachments: off unless a bucket is given (terraform attachments_enabled or
+  # --attachments-bucket). The bucket is reached via the terraform-managed IRSA
+  # SA (no static creds); serviceAccountCreate=false so the chart references it.
+  printf '  storage:\n'
+  if [ -n "${ATTACHMENTS_BUCKET}" ]; then
+    printf '    backend: s3\n'
+    printf '    s3:\n'
+    printf '      bucket: %s\n' "${ATTACHMENTS_BUCKET}"
+    printf '      region: %s\n' "${AWS_REGION}"
+    printf '      serviceAccountName: %s\n' "tokonoma-sa"
+    printf '      serviceAccountCreate: false\n'
+  else
+    printf '    backend: none\n'
+  fi
+  printf '\n'
+
+  printf 'postgres:\n  persistence:\n    storageClass: %s\n\n' "${STORAGE_CLASS}"
+  printf 'ollama:\n  persistence:\n    storageClass: %s\n' "${STORAGE_CLASS}"
+
+  if [ "${TELEMETRY}" = "true" ]; then
+    printf '\n'
+    printf '# Customer-scoped telemetry indexes (created if absent, never deleted).\n'
+    printf '# Point the customer app OTel collector at these names; self-monitoring\n'
+    printf '# uses the chart default otel-* indexes.\n'
+    printf 'telemetryIndexes:\n'
+    printf '  - { name: %s-logs, schema: logs }\n' "${CUSTOMER}"
+    printf '  - { name: %s-traces, schema: traces }\n' "${CUSTOMER}"
+    printf '  - { name: %s-k8s-inventory, schema: k8s-inventory }\n' "${CUSTOMER}"
+    printf '\n'
+    printf 'quickwit:\n'
+    printf '  serviceAccount:\n'
+    printf '    create: false\n'
+    printf '    name: %s\n' "tokonoma-sa"
+    printf '  config:\n'
+    printf '    default_index_root_uri: s3://%s/\n' "${S3_BUCKET}"
+    printf '    storage:\n      s3:\n        region: %s\n' "${AWS_REGION}"
+    printf '  searcher:\n    persistentVolume:\n      storageClass: %s\n' "${STORAGE_CLASS}"
+    printf '  indexer:\n    persistentVolume:\n      storageClass: %s\n' "${STORAGE_CLASS}"
+  fi
+} > "${VALUES}"
+ok "tokonoma.values.yaml"
+
+# Copy the user's overlay (if any) alongside, applied last by the helm command.
+OVERLAY=""
+if [ -n "${VALUES_OVERRIDES_DIR}" ] && [ -f "${VALUES_OVERRIDES_DIR}/tokonoma.values.yaml" ]; then
+  cp "${VALUES_OVERRIDES_DIR}/tokonoma.values.yaml" "${OUT}/tokonoma.overlay.yaml"
+  OVERLAY="tokonoma.overlay.yaml"
+  ok "tokonoma.overlay.yaml (from ${VALUES_OVERRIDES_DIR})"
+fi
+
+# --- manifest.json ----------------------------------------------------------
+
+step "manifest" "writing"
+cat > "${OUT}/manifest.json" <<MANIFEST
+{
+  "version": 2,
+  "rendered_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "chart": "oci://public.ecr.aws/tokonoma/charts/tokonoma",
+  "context": {
+    "customer": "${CUSTOMER}",
+    "cluster_name": "${CLUSTER_NAME}",
+    "cluster_region": "${AWS_REGION}",
+    "namespace": "${NAMESPACE}",
+    "release_name": "${RELEASE_NAME}",
+    "chart_version": "${CHART_VERSION}",
+    "telemetry_platform": ${TELEMETRY},
+    "auth_provider": "${AUTH_PROVIDER}"$([ -n "${MCP_DOMAIN}" ] && printf ',\n    "mcp_domain": "%s"' "${MCP_DOMAIN}")$([ -n "${MCP_IMAGE_TAG}" ] && printf ',\n    "mcp_image_tag": "%s"' "${MCP_IMAGE_TAG}")
+  }
+}
+MANIFEST
+ok "manifest.json"
+
+# --- Print the helm command -------------------------------------------------
+
+printf '\n%b%bRendered to %s%b\n' "${_C_B}" "${_C_G}" "${OUT}" "${_C_0}"
+printf '%bApply with:%b bin/deploy --config=%s\n' "${_C_B}" "${_C_0}" "${OUT}"
+printf '%bOr run directly%b — from inside %s:\n\n' "${_C_B}" "${_C_0}" "${OUT}"
+
+cat <<EOF
+aws eks update-kubeconfig --name ${CLUSTER_NAME} --region ${AWS_REGION}
+helm registry logout public.ecr.aws 2>/dev/null || true
+helm upgrade --install ${RELEASE_NAME} oci://public.ecr.aws/tokonoma/charts/tokonoma \\
+  --version ${CHART_VERSION} \\
+  -n ${NAMESPACE} \\
+  -f tokonoma.values.yaml$([ -n "${OVERLAY}" ] && printf ' \\\n  -f %s' "${OVERLAY}") \\
+  --wait --timeout=10m
+EOF
+printf '\n'

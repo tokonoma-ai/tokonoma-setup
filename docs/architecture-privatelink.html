@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Tokonoma — architecture (PrivateLink)</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, system-ui, sans-serif;
+      background: #f8fafc;
+      color: #0f172a;
+      padding: 40px 56px 56px;
+      line-height: 1.4;
+    }
+    .header { margin-bottom: 28px; }
+    h1 { font-size: 28px; font-weight: 700; margin: 0 0 4px; letter-spacing: -0.01em; }
+    .subtitle { color: #64748b; font-size: 15px; margin: 0; }
+
+    .aws-account {
+      background: #fff7ed;
+      border: 2px solid #fb923c;
+      border-radius: 14px;
+      padding: 36px 28px 28px;
+      position: relative;
+    }
+    .frame-label {
+      position: absolute;
+      top: -13px;
+      left: 24px;
+      background: #fb923c;
+      color: #fff;
+      padding: 4px 14px;
+      border-radius: 6px;
+      font-weight: 600;
+      font-size: 13px;
+      letter-spacing: 0.02em;
+    }
+
+    .row {
+      display: grid;
+      grid-template-columns: 1.1fr 0.5fr 2fr;
+      gap: 18px;
+      align-items: stretch;
+    }
+    .vpc {
+      background: #eff6ff;
+      border: 2px solid #3b82f6;
+      border-radius: 12px;
+      padding: 28px 20px 22px;
+      position: relative;
+    }
+    .vpc-label {
+      position: absolute;
+      top: -12px;
+      left: 18px;
+      background: #3b82f6;
+      color: #fff;
+      padding: 3px 12px;
+      border-radius: 5px;
+      font-weight: 600;
+      font-size: 12px;
+    }
+    .apps-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .app-card {
+      background: #fff;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-size: 14px;
+      font-weight: 500;
+    }
+    .app-card .sub { color: #64748b; font-size: 12px; font-weight: 400; margin-top: 2px; }
+    .app-more { text-align: center; color: #94a3b8; font-size: 13px; margin: 4px 0; }
+
+    /* PrivateLink-specific: VPC endpoint card on the apps side */
+    .vpce-card {
+      background: #ecfeff;
+      border: 1px dashed #0891b2;
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      color: #0e7490;
+      text-align: center;
+      margin-top: 6px;
+    }
+    .vpce-card .sub { color: #0e7490; font-size: 11px; font-weight: 400; margin-top: 2px; opacity: 0.8; }
+
+    /* Connector between VPCs */
+    .connector {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      text-align: center;
+      gap: 8px;
+    }
+    .connector .arrow {
+      font-size: 34px;
+      color: #0891b2;
+      line-height: 1;
+    }
+    .connector .pri { font-weight: 600; font-size: 13px; color: #0f172a; }
+    .connector .sec { color: #64748b; font-size: 12px; }
+
+    /* Cluster VPC inner layout */
+    .layers {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .layer {
+      border: 1px dashed #94a3b8;
+      border-radius: 10px;
+      padding: 18px 14px 12px;
+      position: relative;
+      background: rgba(255, 255, 255, 0.4);
+    }
+    .layer-label {
+      position: absolute;
+      top: -9px;
+      left: 14px;
+      background: #eff6ff;
+      color: #475569;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      padding: 0 8px;
+    }
+    .components {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .component {
+      background: #fff;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 14px;
+      font-weight: 500;
+      min-width: 130px;
+      flex: 1 1 130px;
+    }
+    .component .sub {
+      color: #64748b;
+      font-size: 12px;
+      font-weight: 400;
+      margin-top: 2px;
+    }
+    /* NLB highlighted as the entry point */
+    .component.nlb {
+      background: #ecfeff;
+      border: 1px dashed #0891b2;
+      color: #0e7490;
+    }
+    .component.nlb .sub { color: #0e7490; opacity: 0.85; }
+    .layer.ops {
+      background: rgba(148, 163, 184, 0.12);
+      border-style: dotted;
+      border-color: #94a3b8;
+    }
+    .component.muted {
+      background: #f8fafc;
+      color: #475569;
+      border-style: dashed;
+    }
+
+    .storage-row {
+      display: flex;
+      justify-content: flex-end;
+      margin-top: 16px;
+      padding-right: 12px;
+    }
+    .s3 {
+      background: #fff;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      padding: 10px 18px;
+      font-size: 13px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .s3 .tag {
+      background: #fef3c7;
+      color: #92400e;
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 3px;
+      letter-spacing: 0.05em;
+    }
+
+    .external-link {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      margin: 22px 0 14px;
+      color: #475569;
+      font-size: 13px;
+    }
+    .external-link .arrow { font-size: 22px; color: #475569; }
+    .ai-tools {
+      background: #f1f5f9;
+      border: 2px solid #64748b;
+      border-radius: 12px;
+      padding: 24px 20px 18px;
+      position: relative;
+    }
+    .ai-frame-label {
+      position: absolute;
+      top: -12px;
+      left: 18px;
+      background: #64748b;
+      color: #fff;
+      padding: 3px 12px;
+      border-radius: 5px;
+      font-weight: 600;
+      font-size: 12px;
+    }
+    .ai-tools .components { justify-content: center; }
+    .ai-tools .component { flex: 0 0 auto; min-width: 110px; text-align: center; }
+
+    .install {
+      margin-top: 28px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+    }
+    .step {
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 14px 18px;
+    }
+    .step-num {
+      display: inline-block;
+      background: #0f172a;
+      color: #fff;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      text-align: center;
+      line-height: 22px;
+      font-size: 12px;
+      font-weight: 700;
+      margin-right: 8px;
+    }
+    .step-title {
+      font-weight: 600;
+      font-size: 14px;
+      display: inline-block;
+    }
+    .step-body {
+      color: #475569;
+      font-size: 13px;
+      margin-top: 6px;
+      margin-left: 30px;
+    }
+    .step-body code {
+      background: #f1f5f9;
+      padding: 1px 6px;
+      border-radius: 3px;
+      font-size: 12px;
+    }
+
+    .caption {
+      margin-top: 22px;
+      text-align: center;
+      color: #64748b;
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>Tokonoma in your AWS account — PrivateLink</h1>
+    <p class="subtitle">One-way ingest from your apps VPC to the cluster VPC over a VPC endpoint. Required when apps and cluster span accounts or have overlapping CIDRs.</p>
+  </div>
+
+  <div class="aws-account">
+    <div class="frame-label">CUSTOMER AWS ACCOUNT</div>
+
+    <div class="row">
+      <!-- Apps VPC -->
+      <div class="vpc">
+        <div class="vpc-label">YOUR APPS VPC</div>
+        <div class="apps-stack">
+          <div class="app-card">App<div class="sub">+ OTel collector</div></div>
+          <div class="app-card">App<div class="sub">+ OTel collector</div></div>
+          <div class="app-card">App<div class="sub">+ OTel collector</div></div>
+          <div class="app-more">…</div>
+          <div class="vpce-card">VPC endpoint (consumer)<div class="sub">from <code>ingest-consumer</code> module</div></div>
+        </div>
+      </div>
+
+      <!-- Connector -->
+      <div class="connector">
+        <div class="arrow">→</div>
+        <div class="pri">PrivateLink</div>
+        <div class="sec">one-way<br>(apps → cluster)</div>
+        <div class="sec" style="margin-top:8px;">OTLP gRPC :7281</div>
+      </div>
+
+      <!-- Cluster VPC -->
+      <div class="vpc">
+        <div class="vpc-label">TOKONOMA CLUSTER VPC — EKS</div>
+        <div class="layers">
+          <div class="layer">
+            <div class="layer-label">Ingest</div>
+            <div class="components">
+              <div class="component nlb">NLB :7281<div class="sub">VPC endpoint service</div></div>
+              <div class="component">Quickwit indexer<div class="sub">OTLP :7281 · logs · traces · k8s inventory</div></div>
+            </div>
+          </div>
+          <div class="layer">
+            <div class="layer-label">Storage &amp; state</div>
+            <div class="components">
+              <div class="component">Quickwit searcher<div class="sub">logs + traces · splits in S3</div></div>
+              <div class="component">Postgres + pgvector<div class="sub">memory store · Quickwit metastore</div></div>
+              <div class="component">Ollama<div class="sub">embeddings for memory search</div></div>
+            </div>
+          </div>
+          <div class="layer">
+            <div class="layer-label">AI-facing interface</div>
+            <div class="components">
+              <div class="component">toko-mcp<div class="sub">MCP API · OAuth 2.1</div></div>
+              <div class="component">toko-runner<div class="sub">optional · alert investigations</div></div>
+            </div>
+          </div>
+          <div class="layer ops">
+            <div class="layer-label">Internal cluster monitoring (optional, off by default)</div>
+            <div class="components">
+              <div class="component muted">Prometheus<div class="sub">scrapes Quickwit + toko-mcp</div></div>
+              <div class="component muted">Grafana<div class="sub">ops dashboards</div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="storage-row">
+      <div class="s3"><span class="tag">S3</span> Quickwit object storage (logs &amp; traces)</div>
+    </div>
+  </div>
+
+  <div class="external-link">
+    <div class="arrow">↓</div>
+    <div>HTTPS + OAuth 2.1 · public ALB or PrivateLink</div>
+  </div>
+
+  <div class="ai-tools">
+    <div class="ai-frame-label">AI TOOLS (MCP CLIENTS)</div>
+    <div class="components">
+      <div class="component">Claude</div>
+      <div class="component">Cursor</div>
+      <div class="component">Other MCP clients</div>
+    </div>
+  </div>
+
+  <div class="install">
+    <div class="step">
+      <span class="step-num">1</span><span class="step-title">terraform apply  ·  <code>platform</code> + <code>ingest-consumer</code></span>
+      <div class="step-body">Apply <code>modules/aws/platform</code> with <code>privatelink_enabled = true</code> in the cluster VPC, then <code>modules/aws/ingest-consumer</code> in the apps VPC against the exported service name.</div>
+    </div>
+    <div class="step">
+      <span class="step-num">2</span><span class="step-title"><code>./bin/deploy</code>  ·  ~10 min</span>
+      <div class="step-body">Renders Helm values from Terraform outputs, then <code>helm upgrade --install</code>s every component into the <code>tokonoma</code> namespace. Idempotent — re-run any time.</div>
+    </div>
+  </div>
+
+  <div class="caption">
+    PrivateLink topology. Connection is customer-initiated only — the cluster VPC has no reachability back into the apps VPC.
+  </div>
+</body>
+</html>
