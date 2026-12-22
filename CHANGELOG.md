@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.0](https://github.com/tokonoma-ai/tokonoma-setup/compare/v0.19.0...v0.20.0) (2026-12-22)
+
+
+### Features
+
+* **platform:** allow a private-only EKS API endpoint ([#1](https://github.com/tokonoma-ai/tokonoma-setup/issues/1)) ([bcb8b86](https://github.com/tokonoma-ai/tokonoma-setup/commit/bcb8b86cd26c0feb190b81aa82778f383c1fe1ee))
+
 ## [0.17.0](https://github.com/tokonoma-ai/tokonoma-setup/compare/v0.16.0...v0.17.0) (2026-12-10)
 
 
