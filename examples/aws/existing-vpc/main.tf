@@ -5,7 +5,7 @@ module "tokonoma" {
 
   customer               = "acme"
   aws_region             = "us-west-2"
-  tokonoma_chart_version = "0.49.1"
+  tokonoma_chart_version = "0.50.0"
   enable_telemetry       = false
 
   existing_vpc_id                   = "vpc-12345678"

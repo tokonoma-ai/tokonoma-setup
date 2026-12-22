@@ -9,7 +9,19 @@ module "eks" {
   subnet_ids               = local.workload_subnet_ids
   control_plane_subnet_ids = local.control_plane_subnet_ids
 
-  endpoint_public_access = true
+  endpoint_public_access = var.enable_public_eks_api
+
+  # EKS opens the private endpoint only to the cluster and its nodes.
+  security_group_additional_rules = length(var.private_eks_api_cidrs) == 0 ? {} : {
+    ingress_private_api = {
+      description = "EKS private API access"
+      type        = "ingress"
+      from_port   = 443
+      to_port     = 443
+      protocol    = "tcp"
+      cidr_blocks = var.private_eks_api_cidrs
+    }
+  }
 
   # Admin identity. By default the EKS module grants cluster-admin to whoever
   # runs `terraform apply` (caller identity) and likewise makes that caller the

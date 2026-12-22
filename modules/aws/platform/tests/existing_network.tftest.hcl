@@ -52,7 +52,7 @@ override_data {
 variables {
   customer                          = "acme"
   aws_region                        = "us-west-2"
-  tokonoma_chart_version            = "0.49.1"
+  tokonoma_chart_version            = "0.50.0"
   enable_telemetry                  = false
   existing_vpc_id                   = "vpc-12345678"
   existing_control_plane_subnet_ids = ["subnet-10000001", "subnet-10000002", "subnet-10000003"]
@@ -274,4 +274,28 @@ run "too_many_node_zones" {
     node_az_count                = 2
   }
   expect_failures = [var.node_az_count]
+}
+
+run "private_api_only" {
+  command = plan
+  variables {
+    enable_public_eks_api = false
+    private_eks_api_cidrs = ["10.0.8.0/24"]
+  }
+}
+
+run "private_api_without_cidrs" {
+  command = plan
+  variables {
+    enable_public_eks_api = false
+  }
+  expect_failures = [var.enable_public_eks_api]
+}
+
+run "invalid_private_api_cidr" {
+  command = plan
+  variables {
+    private_eks_api_cidrs = ["10.0.8.0"]
+  }
+  expect_failures = [var.private_eks_api_cidrs]
 }

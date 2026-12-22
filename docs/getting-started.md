@@ -9,7 +9,7 @@ before applying.
 
 On the machine you'll run `terraform apply` from:
 
-- Terraform `>= 1.9.0`
+- Terraform `>= 1.9.0` (not 1.15.0, which fails to initialize the module)
 - AWS CLI v2, authenticated for the target account (`aws sts get-caller-identity`
   should return the account you intend to deploy into)
 - `kubectl` on `PATH` — required by `bin/deploy` (workload install, see step 6)
@@ -87,7 +87,7 @@ module "tokonoma" {
 
   customer               = local.customer
   aws_region             = local.aws_region
-  tokonoma_chart_version = "0.49.1"    # all-in-one tokonoma chart pin; bin/deploy reads this from the matching tf output
+  tokonoma_chart_version = "0.50.0"    # all-in-one tokonoma chart pin; bin/deploy reads this from the matching tf output
   # attachments_enabled  = true       # S3 bucket for toko-mcp memory attachments; off by default
   # enable_cognito       = true       # Optional OAuth client for MCP, off by default
   # enable_telemetry     = true       # Quickwit index bucket and access

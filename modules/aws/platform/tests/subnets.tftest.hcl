@@ -30,7 +30,7 @@ override_module {
 variables {
   customer               = "acme"
   aws_region             = "us-west-2"
-  tokonoma_chart_version = "0.49.1"
+  tokonoma_chart_version = "0.50.0"
 }
 
 run "default_subnets" {
