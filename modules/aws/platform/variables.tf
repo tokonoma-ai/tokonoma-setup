@@ -59,7 +59,7 @@ variable "node_ami_type" {
 variable "az_count" {
   type        = number
   default     = 3
-  description = "Number of AZs the VPC and EKS control plane span. EKS requires at least 2."
+  description = "Number of availability zones for a new VPC. Existing subnets determine their own zones."
   validation {
     condition     = contains([2, 3], var.az_count)
     error_message = "az_count must be 2 or 3."
@@ -69,10 +69,12 @@ variable "az_count" {
 variable "node_az_count" {
   type        = number
   default     = null
-  description = "Number of AZs to place the managed node group in. Defaults to az_count (workers spread across the cluster). Set to 1 to pin workers to a single AZ and avoid cross-AZ data-transfer costs at the expense of node-level HA. Must be ≤ az_count."
+  description = "Use the first N distinct zones in workload subnet order for workers. Defaults to all workload zones. Set to 1 to pin workers to the first zone."
   validation {
-    condition     = var.node_az_count == null ? true : (var.node_az_count >= 1 && var.node_az_count <= 3)
-    error_message = "node_az_count must be between 1 and 3, or null to match az_count."
+    condition = var.node_az_count == null ? true : (
+      var.node_az_count >= 1 && var.node_az_count <= length(local.workload_zones) && floor(var.node_az_count) == var.node_az_count
+    )
+    error_message = "node_az_count must be a positive whole number no greater than the number of workload zones."
   }
 }
 
@@ -111,13 +113,70 @@ variable "cluster_version" {
   }
 }
 
-variable "vpc_cidr" {
+variable "existing_vpc_id" {
   type        = string
-  default     = "10.64.0.0/16"
-  description = "CIDR block for the VPC the module creates."
+  default     = null
+  description = "ID of the existing VPC to use for a new EKS cluster."
 
   validation {
-    condition = try(
+    condition = (
+      (var.existing_vpc_id == null) == (var.existing_control_plane_subnet_ids == null) &&
+      (var.existing_vpc_id == null) == (var.existing_workload_subnet_ids == null)
+    )
+    error_message = "Set existing_vpc_id, existing_control_plane_subnet_ids and existing_workload_subnet_ids together or omit all three."
+  }
+
+  validation {
+    condition     = var.existing_vpc_id == null || alltrue([for subnet in data.aws_subnet.existing : subnet.vpc_id == var.existing_vpc_id])
+    error_message = "All control plane and workload subnets must belong to existing_vpc_id."
+  }
+
+  validation {
+    condition = var.existing_vpc_id == null || length(distinct([
+      for id in coalesce(var.existing_control_plane_subnet_ids, []) : data.aws_subnet.existing[id].availability_zone
+    ])) >= 2
+    error_message = "Supply control plane subnets in at least two different availability zones."
+  }
+}
+
+variable "existing_control_plane_subnet_ids" {
+  type        = list(string)
+  default     = null
+  description = "Subnets for EKS control plane network interfaces in the existing VPC."
+
+  validation {
+    condition = var.existing_control_plane_subnet_ids == null ? true : alltrue([
+      for id in var.existing_control_plane_subnet_ids : try(trimspace(id) != "", false)
+    ])
+    error_message = "Each control plane subnet ID must be nonempty."
+  }
+}
+
+variable "existing_workload_subnet_ids" {
+  type        = list(string)
+  default     = null
+  description = "Subnets for worker nodes in the existing VPC, in order of zone preference."
+
+  validation {
+    condition = var.existing_workload_subnet_ids == null ? true : (
+      length(var.existing_workload_subnet_ids) > 0 && alltrue([for id in var.existing_workload_subnet_ids : try(trimspace(id) != "", false)])
+    )
+    error_message = "Supply at least one workload subnet ID. Each ID must be nonempty."
+  }
+}
+
+variable "vpc_cidr" {
+  type        = string
+  default     = null
+  description = "IPv4 CIDR block for a new VPC. Defaults to 10.64.0.0/16."
+
+  validation {
+    condition     = var.existing_vpc_id == null || var.vpc_cidr == null
+    error_message = "Omit vpc_cidr when you use an existing VPC."
+  }
+
+  validation {
+    condition = var.vpc_cidr == null ? true : try(
       can(cidrnetmask(var.vpc_cidr)) && cidrsubnet(var.vpc_cidr, 0, 0) == var.vpc_cidr &&
       tonumber(split("/", var.vpc_cidr)[1]) >= 8 &&
       tonumber(split("/", var.vpc_cidr)[1]) <= (var.az_count == 2 ? 25 : 24),
@@ -130,8 +189,9 @@ variable "vpc_cidr" {
     # Two networks overlap if either network address falls inside the other.
     condition = try(alltrue([
       for i, subnet in local.subnet_overrides :
-      subnet.prefix >= tonumber(split("/", var.vpc_cidr)[1]) &&
-      cidrhost("${subnet.address}/${split("/", var.vpc_cidr)[1]}", 0) == cidrhost(var.vpc_cidr, 0) &&
+      subnet.prefix >= tonumber(split("/", coalesce(var.vpc_cidr, local.default_vpc_cidr))[1]) &&
+      cidrhost("${subnet.address}/${split("/", coalesce(var.vpc_cidr, local.default_vpc_cidr))[1]}", 0) ==
+      cidrhost(coalesce(var.vpc_cidr, local.default_vpc_cidr), 0) &&
       alltrue([
         for j, other in local.subnet_overrides :
         cidrhost("${subnet.address}/${other.prefix}", 0) != other.address if i != j
@@ -147,8 +207,10 @@ variable "public_subnet_cidrs" {
   description = "Public IPv4 subnets in availability zone order, one per zone."
 
   validation {
-    condition     = (var.public_subnet_cidrs == null) == (var.private_subnet_cidrs == null)
-    error_message = "Set public_subnet_cidrs and private_subnet_cidrs together or leave both null."
+    condition = var.existing_vpc_id == null ? (
+      (var.public_subnet_cidrs == null) == (var.private_subnet_cidrs == null)
+    ) : (var.public_subnet_cidrs == null && var.private_subnet_cidrs == null)
+    error_message = "Set public_subnet_cidrs and private_subnet_cidrs together for a new VPC. Omit both for an existing VPC."
   }
 
   validation {

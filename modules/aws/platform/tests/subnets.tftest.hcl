@@ -38,8 +38,18 @@ run "default_subnets" {
 
   assert {
     condition = (
-      module.vpc.public_subnets_cidr_blocks == tolist(["10.64.0.0/20", "10.64.16.0/20", "10.64.32.0/20"]) &&
-      module.vpc.private_subnets_cidr_blocks == tolist(["10.64.128.0/20", "10.64.144.0/20", "10.64.160.0/20"])
+      length(module.vpc) == 1 && length(aws_vpc_endpoint.s3) == 1 &&
+      length(data.aws_subnet.existing) == 0 &&
+      module.vpc[0].vpc_cidr_block == "10.64.0.0/16" &&
+      length(module.vpc[0].natgw_ids) == 1
+    )
+    error_message = "The default plan must create one VPC, one NAT gateway and the S3 endpoint."
+  }
+
+  assert {
+    condition = (
+      module.vpc[0].public_subnets_cidr_blocks == tolist(["10.64.0.0/20", "10.64.16.0/20", "10.64.32.0/20"]) &&
+      module.vpc[0].private_subnets_cidr_blocks == tolist(["10.64.128.0/20", "10.64.144.0/20", "10.64.160.0/20"])
     )
     error_message = "The default subnets changed."
   }
@@ -76,8 +86,8 @@ run "two_zone_16" {
 
   assert {
     condition = (
-      module.vpc.public_subnets_cidr_blocks == tolist(["10.64.0.0/20", "10.64.16.0/20"]) &&
-      module.vpc.private_subnets_cidr_blocks == tolist(["10.64.128.0/20", "10.64.144.0/20"])
+      module.vpc[0].public_subnets_cidr_blocks == tolist(["10.64.0.0/20", "10.64.16.0/20"]) &&
+      module.vpc[0].private_subnets_cidr_blocks == tolist(["10.64.128.0/20", "10.64.144.0/20"])
     )
     error_message = "Two zones must keep the first two subnets of each original range."
   }
@@ -93,8 +103,8 @@ run "two_zone_20" {
 
   assert {
     condition = (
-      module.vpc.public_subnets_cidr_blocks == tolist(["10.0.0.0/24", "10.0.1.0/24"]) &&
-      module.vpc.private_subnets_cidr_blocks == tolist(["10.0.8.0/24", "10.0.9.0/24"])
+      module.vpc[0].public_subnets_cidr_blocks == tolist(["10.0.0.0/24", "10.0.1.0/24"]) &&
+      module.vpc[0].private_subnets_cidr_blocks == tolist(["10.0.8.0/24", "10.0.9.0/24"])
     )
     error_message = "The original /24s must stay at offsets 0, 1, 8 and 9."
   }
@@ -109,8 +119,8 @@ run "three_zone_22" {
 
   assert {
     condition = (
-      module.vpc.public_subnets_cidr_blocks == tolist(["10.0.0.0/26", "10.0.0.64/26", "10.0.0.128/26"]) &&
-      module.vpc.private_subnets_cidr_blocks == tolist(["10.0.2.0/26", "10.0.2.64/26", "10.0.2.128/26"])
+      module.vpc[0].public_subnets_cidr_blocks == tolist(["10.0.0.0/26", "10.0.0.64/26", "10.0.0.128/26"]) &&
+      module.vpc[0].private_subnets_cidr_blocks == tolist(["10.0.2.0/26", "10.0.2.64/26", "10.0.2.128/26"])
     )
     error_message = "A /22 must keep the original /26s."
   }
@@ -125,8 +135,8 @@ run "three_zone_23" {
 
   assert {
     condition = (
-      module.vpc.public_subnets_cidr_blocks == tolist(["10.0.0.0/27", "10.0.0.32/27", "10.0.0.64/27"]) &&
-      module.vpc.private_subnets_cidr_blocks == tolist(["10.0.1.0/27", "10.0.1.32/27", "10.0.1.64/27"])
+      module.vpc[0].public_subnets_cidr_blocks == tolist(["10.0.0.0/27", "10.0.0.32/27", "10.0.0.64/27"]) &&
+      module.vpc[0].private_subnets_cidr_blocks == tolist(["10.0.1.0/27", "10.0.1.32/27", "10.0.1.64/27"])
     )
     error_message = "A /23 still fits the original /27s."
   }
@@ -142,8 +152,8 @@ run "two_zone_24" {
 
   assert {
     condition = (
-      module.vpc.private_subnets_cidr_blocks == tolist(["10.0.0.0/26", "10.0.0.64/26"]) &&
-      module.vpc.public_subnets_cidr_blocks == tolist(["10.0.0.128/27", "10.0.0.160/27"])
+      module.vpc[0].private_subnets_cidr_blocks == tolist(["10.0.0.0/26", "10.0.0.64/26"]) &&
+      module.vpc[0].public_subnets_cidr_blocks == tolist(["10.0.0.128/27", "10.0.0.160/27"])
     )
     error_message = "Expected two private /26s, two public /27s and a spare /26."
   }
@@ -158,8 +168,8 @@ run "three_zone_24" {
 
   assert {
     condition = (
-      module.vpc.private_subnets_cidr_blocks == tolist(["10.0.0.0/26", "10.0.0.64/26", "10.0.0.128/26"]) &&
-      module.vpc.public_subnets_cidr_blocks == tolist(["10.0.0.192/28", "10.0.0.208/28", "10.0.0.224/28"])
+      module.vpc[0].private_subnets_cidr_blocks == tolist(["10.0.0.0/26", "10.0.0.64/26", "10.0.0.128/26"]) &&
+      module.vpc[0].public_subnets_cidr_blocks == tolist(["10.0.0.192/28", "10.0.0.208/28", "10.0.0.224/28"])
     )
     error_message = "Expected three private /26s followed by three public /28s."
   }
@@ -175,8 +185,8 @@ run "two_zone_25" {
 
   assert {
     condition = (
-      module.vpc.private_subnets_cidr_blocks == tolist(["10.0.0.128/27", "10.0.0.160/27"]) &&
-      module.vpc.public_subnets_cidr_blocks == tolist(["10.0.0.192/27", "10.0.0.224/27"])
+      module.vpc[0].private_subnets_cidr_blocks == tolist(["10.0.0.128/27", "10.0.0.160/27"]) &&
+      module.vpc[0].public_subnets_cidr_blocks == tolist(["10.0.0.192/27", "10.0.0.224/27"])
     )
     error_message = "Two zones fit four /27s in the upper half of a /24."
   }
@@ -245,8 +255,8 @@ run "explicit_subnets_in_zone_order" {
 
   assert {
     condition = (
-      module.vpc.private_subnets_cidr_blocks == var.private_subnet_cidrs &&
-      module.vpc.public_subnets_cidr_blocks == var.public_subnet_cidrs
+      module.vpc[0].private_subnets_cidr_blocks == var.private_subnet_cidrs &&
+      module.vpc[0].public_subnets_cidr_blocks == var.public_subnet_cidrs
     )
     error_message = "Keep the exact override CIDRs and their order."
   }

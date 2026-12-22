@@ -59,6 +59,12 @@ provider "helm" {
 
 data "aws_caller_identity" "current" {}
 
+moved {
+  from = data.aws_availability_zones.available
+  to   = data.aws_availability_zones.available[0]
+}
+
 data "aws_availability_zones" "available" {
+  count = local.use_existing_vpc ? 0 : 1
   state = "available"
 }

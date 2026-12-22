@@ -16,25 +16,40 @@ locals {
   lbc_policy_name     = "AWSLoadBalancerControllerIAMPolicy-${local.cluster_name}"
   cognito_pool_name   = "toko-mcp-users"
 
-  azs           = slice(data.aws_availability_zones.available.names, 0, var.az_count)
-  node_az_count = coalesce(var.node_az_count, var.az_count)
+  use_existing_vpc         = var.existing_vpc_id != null
+  vpc_id                   = local.use_existing_vpc ? var.existing_vpc_id : module.vpc[0].vpc_id
+  workload_subnet_ids      = local.use_existing_vpc ? var.existing_workload_subnet_ids : module.vpc[0].private_subnets
+  control_plane_subnet_ids = local.use_existing_vpc ? var.existing_control_plane_subnet_ids : local.workload_subnet_ids
+
+  # Keep the caller's zone order, including multiple workload subnets in one zone.
+  azs = local.use_existing_vpc ? [
+    for id in var.existing_workload_subnet_ids : data.aws_subnet.existing[id].availability_zone
+  ] : slice(data.aws_availability_zones.available[0].names, 0, var.az_count)
+  workload_zones = distinct(local.azs)
+  node_subnet_ids = var.node_az_count == null ? local.workload_subnet_ids : [
+    for i, id in local.workload_subnet_ids : id if index(local.workload_zones, local.azs[i]) < var.node_az_count
+  ]
+
+  # Leave the input null so an explicit default CIDR still conflicts with an existing VPC.
+  default_vpc_cidr = "10.64.0.0/16"
+  vpc_cidr         = coalesce(var.vpc_cidr, local.default_vpc_cidr)
 
   # Keep the original offsets while each subnet is at least a /27.
-  vpc_prefix = tonumber(split("/", var.vpc_cidr)[1])
+  vpc_prefix = tonumber(split("/", local.vpc_cidr)[1])
   compact    = local.vpc_prefix > 23
 
   # Pack private quarters first, then public /27s (two zones) or /28s (three).
   public_bits = (var.az_count == 2 ? 27 : 28) - local.vpc_prefix
-  packed_subnets = local.compact ? cidrsubnets(var.vpc_cidr, concat(
+  packed_subnets = local.compact ? cidrsubnets(local.vpc_cidr, concat(
     [for i in range(var.az_count) : 2],
     [for i in range(var.az_count) : local.public_bits]
   )...) : []
 
   private_subnets = var.private_subnet_cidrs != null ? var.private_subnet_cidrs : [
-    for i in range(var.az_count) : local.compact ? local.packed_subnets[i] : cidrsubnet(var.vpc_cidr, 4, i + 8)
+    for i in range(var.az_count) : local.compact ? local.packed_subnets[i] : cidrsubnet(local.vpc_cidr, 4, i + 8)
   ]
   public_subnets = var.public_subnet_cidrs != null ? var.public_subnet_cidrs : [
-    for i in range(var.az_count) : local.compact ? local.packed_subnets[var.az_count + i] : cidrsubnet(var.vpc_cidr, 4, i)
+    for i in range(var.az_count) : local.compact ? local.packed_subnets[var.az_count + i] : cidrsubnet(local.vpc_cidr, 4, i)
   ]
 
   subnet_overrides = var.public_subnet_cidrs == null ? [] : [

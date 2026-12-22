@@ -44,6 +44,10 @@ gateway and an S3 gateway endpoint), an EKS cluster with one `m7g.xlarge`
 worker, core add-ons, the `tokonoma` namespace and a `gp3` StorageClass.
 `bin/deploy` installs toko-mcp, PostgreSQL and Ollama in memory-only mode.
 
+To use your own VPC and private subnets, see the
+[network requirements](modules/aws/platform/README.md#use-an-existing-vpc)
+and [three-zone example](examples/aws/existing-vpc/main.tf).
+
 | Platform option | Default | What it adds |
 | --- | --- | --- |
 | `enable_cognito` | `false` | A user pool and OAuth client for MCP. |
@@ -90,8 +94,8 @@ index retention (defaults to 30 days), and Compute Savings Plans
    - `python3`
 
    In the AWS account, permissions for:
-   - VPC
-   - EKS
+   - VPC creation for a new network, or subnet reads for an existing VPC
+   - EKS and its security groups
    - IAM
    - S3 buckets (telemetry or attachments only)
    - Cognito (only if enabled)
@@ -262,7 +266,7 @@ module:
 
 ```hcl
 module "tokonoma" {
-  source = "git::git@github.com:tokonoma-ai/tokonoma-setup.git//modules/aws/platform?ref=v0.18.1" # x-release-please-version
+  source = "git::git@github.com:tokonoma-ai/tokonoma-setup.git//modules/aws/platform?ref=v0.19.0" # x-release-please-version
 
   tokonoma_chart_version = "0.49.1"
   # ...

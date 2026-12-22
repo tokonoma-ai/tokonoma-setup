@@ -12,6 +12,46 @@ and `enable_lb_controller` all default to `false`.
 
 Topology-level guidance lives in [docs/topologies.md](../../../docs/topologies.md).
 
+## Use an existing VPC
+
+For a **new cluster**, set `existing_vpc_id`, `existing_control_plane_subnet_ids`
+and `existing_workload_subnet_ids` together. Omit `vpc_cidr`, `private_subnet_cidrs`
+and `public_subnet_cidrs`. See the [three-zone example](../../../examples/aws/existing-vpc/main.tf).
+Do not switch a running cluster to this mode. Terraform would remove the
+network it manages.
+
+Supply IDs that Terraform knows at plan time. It reads each subnet with
+`ec2:DescribeSubnets`. It does not change or tag the VPC or subnets.
+It creates no routes, gateways or S3 endpoint.
+EKS still needs its own security groups and network interfaces.
+
+- Use control plane subnets in at least two availability zones. Keep at
+  least [6 free IP addresses per subnet](https://docs.aws.amazon.com/eks/latest/userguide/network-reqs.html).
+  AWS recommends 16. Reserve space in each workload subnet for nodes, pods and upgrades.
+- Workers can use all workload subnets. `node_az_count` selects the first
+  N distinct zones in list order. `az_count` sizes only a new VPC.
+  Keep a worker in each zone where you need to mount an existing EBS volume.
+- Enable VPC DNS resolution and hostnames. Give nodes outbound internet
+  access through a NAT gateway or equivalent. Route S3 traffic through a
+  gateway endpoint or NAT. Keep these routes until cleanup finishes.
+- For the private example, leave `enable_telemetry` and `privatelink_enabled`
+  off. Omit `toko_mcp_domain` and `hosted_zone_id`. No load balancer tags
+  are needed. The [EKS API](https://docs.aws.amazon.com/eks/latest/userguide/cluster-endpoint.html)
+  still has public and private access. For a private runner, allow TCP
+  port 443 from the runner in a cluster security group.
+- If you enable load balancers, the [controller discovers subnets](https://kubernetes-sigs.github.io/aws-load-balancer-controller/latest/deploy/subnet_discovery/)
+  across the VPC. Have the network owner tag public subnets in two or more
+  zones with `kubernetes.io/role/elb=1` for public ingress. For PrivateLink,
+  use `kubernetes.io/role/internal-elb=1` on private subnets. Keep 8 free
+  IP addresses per load balancer subnet.
+
+### Test subnet placement
+
+From `modules/aws/platform`, run `terraform init -backend=false` and
+`terraform test`. Then run `python3 tests/check_eks_subnets.py` to check the
+cluster and worker subnets in the mock plans. Terraform assertions cannot
+read those resources inside the EKS module.
+
 ## Deployment topologies
 
 These ingest options require `enable_telemetry = true`. Skip them for
@@ -35,10 +75,10 @@ today.
 
 ### Core resources
 
-- VPC (default `10.64.0.0/16` across 3 zones), public and private subnets, single NAT, S3 gateway endpoint
+- Unless you supply a VPC, a new VPC (default `10.64.0.0/16` across 3 zones), public and private subnets, one NAT gateway and an S3 gateway endpoint
 - EKS cluster (1.37 by default) with `workers` managed node group
 - Managed add-ons: vpc-cni, kube-proxy, coredns, and the EBS CSI driver (via EKS Pod Identity)
-- OIDC provider for IAM roles for service accounts
+- OIDC provider for IAM roles for service accounts when a bucket or the load balancer controller is enabled
 - `gp3` StorageClass and `tokonoma` namespace
 
 ### Optional resources
@@ -79,7 +119,7 @@ PrivateLink requires both `privatelink_enabled = true` and `enable_telemetry = t
 
 ## Subnet sizing
 
-Each availability zone gets one private and one public subnet. Set
+For a new VPC, each availability zone gets one private and one public subnet. Set
 `az_count` to 2 or 3. A `/23` or larger VPC keeps the original subnet
 addresses. Smaller VPCs reserve a quarter of the block per private subnet.
 

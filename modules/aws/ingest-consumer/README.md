@@ -35,7 +35,7 @@ See [docs/topologies.md](../../../docs/topologies.md).
 
 ```hcl
 module "tokonoma_ingest" {
-  source = "git::git@github.com:tokonoma-ai/tokonoma-setup.git//modules/aws/ingest-consumer?ref=v0.18.1" # x-release-please-version
+  source = "git::git@github.com:tokonoma-ai/tokonoma-setup.git//modules/aws/ingest-consumer?ref=v0.19.0" # x-release-please-version
 
   vpc_id                 = aws_vpc.apps.id
   subnet_ids             = aws_subnet.apps_private[*].id

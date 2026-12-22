@@ -195,10 +195,8 @@ resource "null_resource" "drain_ingest_on_destroy" {
     EOT
   }
 
-  # depends_on inverts on destroy: this null_resource is destroyed BEFORE the
-  # Service, the LBC and the VPC, which is exactly what we need — drain runs
-  # while the cluster network is still up. module.vpc is what holds the NAT
-  # gateway the LBC's AWS calls go out through; nothing else orders it.
+  # On destroy, drain before removing the Service, controller and managed NAT.
+  # In an existing VPC the caller maintains egress until cleanup finishes.
   depends_on = [
     kubernetes_service_v1.ingest,
     helm_release.lbc,

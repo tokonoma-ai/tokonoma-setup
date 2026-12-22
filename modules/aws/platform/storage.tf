@@ -78,11 +78,9 @@ resource "null_resource" "pvc_cleanup_on_destroy" {
   # depends_on inverts on destroy: this runs before everything listed here
   # is torn down. Reclaiming a Released PV takes a node for the EBS CSI
   # controller to run on (module.eks, which holds the node group) and egress
-  # for it to reach the EC2 API: the nodes are in private subnets with only an
-  # S3 endpoint, so that is the NAT gateway and its route (module.vpc, which
-  # nothing else here orders this after). The namespace keeps the PVCs and
-  # their workloads in place for the script to delete; it already depends on
-  # module.eks, which is listed anyway so the requirement reads directly.
+  # for it to reach the EC2 API. Keep the managed NAT gateway and its route
+  # until cleanup finishes. In an existing VPC the caller maintains egress.
+  # Keep the namespace and its workloads in place for the script to delete.
   depends_on = [
     module.eks,
     module.vpc,

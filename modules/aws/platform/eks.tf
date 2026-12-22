@@ -5,9 +5,9 @@ module "eks" {
   name               = local.cluster_name
   kubernetes_version = var.cluster_version
 
-  vpc_id                   = module.vpc.vpc_id
-  subnet_ids               = module.vpc.private_subnets
-  control_plane_subnet_ids = module.vpc.private_subnets
+  vpc_id                   = local.vpc_id
+  subnet_ids               = local.workload_subnet_ids
+  control_plane_subnet_ids = local.control_plane_subnet_ids
 
   endpoint_public_access = true
 
@@ -62,7 +62,7 @@ module "eks" {
     (local.nodegroup_name) = {
       ami_type       = var.node_ami_type
       instance_types = [var.node_type]
-      subnet_ids     = slice(module.vpc.private_subnets, 0, local.node_az_count)
+      subnet_ids     = local.node_subnet_ids
 
       min_size     = var.nodes_min
       max_size     = var.nodes_max

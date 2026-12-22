@@ -21,7 +21,10 @@ On the machine you'll run `terraform apply` from:
 
 In the AWS account itself:
 
-- Permissions to create VPCs, EKS clusters and IAM roles. Add S3 bucket
+- Permissions to create EKS clusters, security groups and IAM roles.
+  For a new network, add VPC creation permissions. For an
+  [existing VPC](../modules/aws/platform/README.md#use-an-existing-vpc),
+  allow `ec2:DescribeSubnets`. Add S3 bucket
   permissions for telemetry or attachments, Cognito if enabled, ACM and
   Route53 for public MCP, and VPC endpoint services for PrivateLink.
 
@@ -49,8 +52,14 @@ Detailed diagrams and the decision tree live in
 
 ## 3. Create a root module
 
-Pick a working directory outside this repo (e.g. `infra/tokonoma/`) and
-create a `main.tf`. Copy
+For an existing VPC, replace the IDs in the [private subnet example](../examples/aws/existing-vpc/main.tf).
+It uses a local module path. Run Terraform in `examples/aws/existing-vpc`
+in this checkout, including steps 4 and 5.
+Use your pipeline role. The cross-account `bin/create-role-example` script
+also grants permissions to create a VPC and its network resources.
+
+For a new VPC, pick a directory outside this repo (e.g. `infra/tokonoma/`).
+Create a `main.tf`. Copy
 [examples/aws/self-managed/main.tf](../examples/aws/self-managed/main.tf)
 as a starting point. `enable_cognito`, `enable_telemetry` and
 `enable_lb_controller` all default to `false`. A public domain or
@@ -74,7 +83,7 @@ provider "aws" {
 }
 
 module "tokonoma" {
-  source = "git::git@github.com:tokonoma-ai/tokonoma-setup.git//modules/aws/platform?ref=v0.18.1" # x-release-please-version
+  source = "git::git@github.com:tokonoma-ai/tokonoma-setup.git//modules/aws/platform?ref=v0.19.0" # x-release-please-version
 
   customer               = local.customer
   aws_region             = local.aws_region
@@ -138,9 +147,9 @@ The `kubeconfig_command` output is a ready-to-run `aws eks update-kubeconfig`
 invocation:
 
 ```sh
-$(terraform output -raw kubeconfig_command)
-kubectl get nodes
-kubectl get ns tokonoma
+$(terraform output -raw kubeconfig_command) &&
+  kubectl get nodes &&
+  kubectl get ns tokonoma
 ```
 
 You should see one node `Ready` and the `tokonoma` namespace present. The
@@ -181,6 +190,16 @@ Two scripts install it:
 Prerequisites on the apply host: `kubectl`, `helm` (v3.8+ for OCI), and `aws`.
 
 ### One-shot
+
+Run `bin/deploy` and `bin/render` from the repository root. For the existing
+VPC example, use this command and keep the same `--from-tf` path wherever
+steps 6 and 7 show `../infra/tokonoma`.
+
+```sh
+./bin/deploy --from-tf=examples/aws/existing-vpc
+```
+
+For a new VPC in the sibling directory from step 3, run
 
 ```sh
 ./bin/deploy --from-tf=../infra/tokonoma

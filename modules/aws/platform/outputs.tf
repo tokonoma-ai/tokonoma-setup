@@ -24,8 +24,8 @@ output "cluster_region" {
 }
 
 output "vpc_id" {
-  value       = module.vpc.vpc_id
-  description = "ID of the VPC the module creates."
+  value       = local.vpc_id
+  description = "ID of the VPC that hosts the cluster."
 }
 
 output "s3_bucket" {
