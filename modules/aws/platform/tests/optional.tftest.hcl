@@ -1,4 +1,13 @@
 mock_provider "aws" {
+  mock_data "aws_iam_session_context" {
+    defaults = { issuer_arn = "arn:aws:iam::123456789012:role/test" }
+  }
+  mock_data "aws_partition" {
+    defaults = { partition = "aws" }
+  }
+  mock_data "aws_caller_identity" {
+    defaults = { arn = "arn:aws:iam::123456789012:role/test" }
+  }
   mock_data "aws_availability_zones" {
     defaults = { names = ["us-west-2a", "us-west-2b", "us-west-2c"] }
   }
@@ -18,13 +27,10 @@ mock_provider "kubernetes" {}
 mock_provider "null" {}
 mock_provider "tls" {}
 
-override_module {
-  target = module.eks
-  outputs = {
-    cluster_name      = "acme"
-    oidc_provider     = "oidc.example.com"
-    oidc_provider_arn = "arn:aws:iam::123456789012:oidc-provider/oidc.example.com"
-  }
+override_resource {
+  target          = module.eks.aws_iam_openid_connect_provider.oidc_provider
+  override_during = plan
+  values          = { arn = "arn:aws:iam::123456789012:oidc-provider/oidc.example.com" }
 }
 
 override_resource {
@@ -56,6 +62,7 @@ run "minimal_by_default" {
 
   assert {
     condition = (
+      module.eks.oidc_provider_arn == null &&
       length(aws_s3_bucket.indexes) == 0 &&
       length(aws_s3_bucket.attachments) == 0 &&
       length(aws_iam_policy.tokonoma_s3) == 0 &&
@@ -64,7 +71,7 @@ run "minimal_by_default" {
       length(kubernetes_service_account_v1.indexer) == 0 &&
       output.s3_bucket == null && output.attachments_bucket == null && output.indexer_role_arn == null
     )
-    error_message = "The default plan must omit both buckets, their permissions and tokonoma-sa."
+    error_message = "The default plan must omit the OIDC provider, both buckets, their permissions and tokonoma-sa."
   }
 
   assert {
@@ -89,6 +96,7 @@ run "telemetry_only" {
 
   assert {
     condition = (
+      module.eks.oidc_provider_arn != null &&
       output.s3_bucket == "acme-tokonoma-indexes" && output.attachments_bucket == null &&
       output.indexer_role_arn == "arn:aws:iam::123456789012:role/TokonomaS3AccessRole-acme" &&
       kubernetes_service_account_v1.indexer[0].metadata[0].name == "tokonoma-sa" &&
@@ -97,7 +105,7 @@ run "telemetry_only" {
       ]) &&
       length(helm_release.lbc) == 0
     )
-    error_message = "Telemetry alone must grant access only to the indexes bucket and skip the controller."
+    error_message = "Telemetry alone must enable IRSA, grant access only to the indexes bucket and skip the controller."
   }
 }
 
@@ -110,6 +118,7 @@ run "attachments_only" {
 
   assert {
     condition = (
+      module.eks.oidc_provider_arn != null &&
       output.s3_bucket == null && output.indexer_role_arn == null &&
       output.attachments_bucket == "acme-tokonoma-attachments" &&
       length(aws_iam_policy.tokonoma_s3) == 1 &&
@@ -120,7 +129,7 @@ run "attachments_only" {
         "arn:aws:s3:::acme-tokonoma-attachments", "arn:aws:s3:::acme-tokonoma-attachments/*"
       ])
     )
-    error_message = "Attachments alone must grant tokonoma-sa access only to attachments and hide the indexer outputs."
+    error_message = "Attachments alone must enable IRSA, grant tokonoma-sa access only to attachments and hide the indexer outputs."
   }
 }
 
@@ -150,6 +159,7 @@ run "controller_only" {
 
   assert {
     condition = (
+      module.eks.oidc_provider_arn != null &&
       length(aws_iam_policy.lbc) == 1 &&
       length(aws_iam_role.lbc) == 1 &&
       length(aws_iam_role_policy_attachment.lbc) == 1 &&
@@ -158,7 +168,7 @@ run "controller_only" {
       length(kubernetes_ingress_v1.toko_mcp) == 0 &&
       length(kubernetes_service_v1.ingest) == 0
     )
-    error_message = "The controller can be installed without a public domain or PrivateLink."
+    error_message = "The controller must enable IRSA even without a public domain or PrivateLink."
   }
 }
 

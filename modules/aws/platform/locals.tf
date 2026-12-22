@@ -1,4 +1,5 @@
 locals {
+  enable_irsa  = local.s3_access_enabled || local.install_lb_controller
   cluster_name = coalesce(var.cluster_name, var.customer)
   bucket_name  = coalesce(var.s3_bucket_name, "${var.customer}-tokonoma-indexes")
   # Memory attachments live in their own bucket, separate from Quickwit's

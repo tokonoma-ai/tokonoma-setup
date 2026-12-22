@@ -40,7 +40,8 @@ If you picked **Tokonoma-operated BYOC**, the rest of this doc is mostly
 background, since you only run the small `ingest-consumer` piece on your
 side. Skip to [byoc-customer-setup.md](byoc-customer-setup.md) for the
 abridged BYOC walkthrough (External ID generation, the cross-account
-role, and what to send Tokonoma).
+role, and what to send Tokonoma). The script uses a scoped inline policy
+by default. You can add `--ip` to limit access by source address.
 
 Detailed diagrams and the decision tree live in
 [topologies.md](topologies.md); cost line items are in
@@ -73,7 +74,7 @@ provider "aws" {
 }
 
 module "tokonoma" {
-  source = "git::git@github.com:tokonoma-ai/tokonoma-setup.git//modules/aws/platform?ref=v0.18.0" # x-release-please-version
+  source = "git::git@github.com:tokonoma-ai/tokonoma-setup.git//modules/aws/platform?ref=v0.18.1" # x-release-please-version
 
   customer               = local.customer
   aws_region             = local.aws_region
@@ -360,6 +361,13 @@ and `enable_telemetry = true` to keep the index bucket and its contents.
 Without a public domain or PrivateLink, set `enable_lb_controller = true`
 to keep the controller. Terraform deletes disabled resources. Review the
 plan before applying.
+
+**Before upgrading an existing cluster to v0.18.1**, check which other roles
+trust the cluster's EKS OpenID Connect (OIDC) provider. Terraform deletes
+the provider if no feature uses IAM roles for service accounts (IRSA).
+Telemetry, attachments, the AWS Load Balancer Controller, a public domain
+and PrivateLink each enable IRSA. If Terraform plans to delete the provider,
+move any roles that trust it to another access method before you apply.
 
 Two pins live in your root module and bump independently:
 

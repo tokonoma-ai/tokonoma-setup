@@ -9,6 +9,11 @@ module "vpc" {
   public_subnets  = local.public_subnets
   private_subnets = local.private_subnets
 
+  # Leave AWS defaults unmanaged so the role cannot claim untagged resources.
+  manage_default_security_group = false
+  manage_default_route_table    = false
+  manage_default_network_acl    = false
+
   enable_nat_gateway   = true
   single_nat_gateway   = true
   enable_dns_hostnames = true

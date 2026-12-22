@@ -39,8 +39,7 @@ module "eks" {
   enabled_log_types           = []
   create_cloudwatch_log_group = false
 
-  # IRSA requires the OIDC provider. The module creates it when enable_irsa=true.
-  enable_irsa = true
+  enable_irsa = local.enable_irsa
 
   # The EKS module v20 default `node_security_group` only self-allows TCP
   # 1025-65535 between nodes. That blocks pod-to-pod traffic on privileged

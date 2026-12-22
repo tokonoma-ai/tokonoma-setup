@@ -1,6 +1,6 @@
 ---
 name: tokonoma-onboarding
-description: Deploy Tokonoma to AWS using the tokonoma-setup repo. Covers self-managed (customer applies platform — peered VPCs recommended, or PrivateLink — and installs workloads via bin/render + bin/deploy) and Tokonoma-operated BYOC (customer provisions a cross-account role and applies ingest-consumer after handoff). Use when the user wants to set up, deploy, install, onboard with, or get started with Tokonoma, or asks how to use this repo.
+description: Deploy Tokonoma to AWS with tokonoma-setup. Covers self-managed and Tokonoma-operated BYOC deployments. Use when the user wants to set up, deploy, install, onboard with, or get started with Tokonoma.
 ---
 
 # Tokonoma onboarding
@@ -26,7 +26,7 @@ This gates everything else, so confirm it first. Use Cursor's
 
 - Self-managed → customer applies the platform module themselves.
 - Tokonoma-operated (BYOC) → Tokonoma applies via cross-account access;
-  customer applies only `ingest-consumer` after Tokonoma's handoff.
+  the customer applies `ingest-consumer` only for PrivateLink.
 
 If they're unsure, send them to [docs/topologies.md](../../../docs/topologies.md)
 for diagrams + a decision tree.
@@ -130,16 +130,13 @@ keep existing Cognito resources on upgrade. Otherwise Terraform destroys them.
 ## Walk them through it (BYOC)
 
 The customer doesn't apply the platform module — Tokonoma does, via
-cross-account `assume_role`. The customer's job is: provision a cross-account
-IAM role, hand Tokonoma a few values, then apply the small `ingest-consumer`
-module on their side once Tokonoma sends back the service name.
+cross-account `assume_role`. The customer creates the role and sends
+the deployment details to Tokonoma.
 Authoritative walkthrough:
 [docs/byoc-customer-setup.md](../../../docs/byoc-customer-setup.md).
 
-Before they start they'll need: an AWS account dedicated to Tokonoma (or
-permission to create one — see the appendix in the doc above for an AWS
-Organizations subaccount recipe), a domain for the MCP endpoint
-(e.g. `mcp.acme.example.com`), and a Route53 hosted zone that serves it.
+Use a dedicated AWS account for `--irsa`, `--cognito` or `--domain`.
+Confirm whether MCP is public and whether telemetry uses PrivateLink.
 
 1. **Generate an External ID** — a shared secret bound to the role's trust
    policy:
@@ -155,22 +152,25 @@ Organizations subaccount recipe), a domain for the MCP endpoint
      https://raw.githubusercontent.com/tokonoma-ai/tokonoma-setup/main/bin/create-role-example
    chmod +x tokonoma-setup
    less tokonoma-setup            # review before running
-   EXTERNAL_ID=$EXTERNAL_ID ./tokonoma-setup
+   ./tokonoma-setup --cluster "$CLUSTER" --region "$REGION"
    ```
-   Default attaches `PowerUserAccess + IAMFullAccess`. For a granular inline
-   policy scoped to just the AWS actions Tokonoma uses (EKS, EC2/VPC, IAM
-   for IRSA + OIDC provider, CloudFormation for eksctl, S3, ACM, Route53,
-   Cognito, AutoScaling, ELB, Logs, KMS), add `--strict`.
-   Add `--ip <cidr>` to lock the role to Tokonoma's egress CIDR (ask
-   Tokonoma for the current value). Script prints the role ARN at the end.
-3. **Reply to Tokonoma** with: role ARN, External ID, AWS account ID, AWS
-   region, MCP domain, Route53 hosted zone ID, and apps account ID (often
-   the same as the dedicated account).
-4. **Wait for the handoff.** Tokonoma runs `terraform apply` on their side
-   (~20 minutes) and sends the MCP URL and ingest VPC endpoint service name
-   (`com.amazonaws.vpce.<region>.vpce-svc-...`). They send a client ID and
-   secret only if they enabled Cognito.
-5. **Apply ingest-consumer in the apps VPC.** Copy
+   Confirm the cluster name (up to 28 characters) and region.
+   For public MCP only, add `--domain "$MCP_DOMAIN" --zone-id "$ZONE_ID"`.
+   For private MCP, add `--irsa` for telemetry, attachments or the load
+   balancer controller. PrivateLink requires telemetry. Add `--cognito` for Cognito.
+   Review the optional tagging risk in the BYOC guide before running the script.
+   The script installs one scoped inline policy. `--strict` is an alias.
+   Use `--ip <cidr>` to limit source addresses. Updates keep the limit
+   unless you specify `--remove-ip`. Save the role ARN. Review the setup
+   limits and workload role trust boundary in the BYOC guide.
+3. **Send Tokonoma** the role ARN, External ID, AWS account ID and region.
+   Include the domain and Route 53 hosted zone ID only for public MCP.
+   Include the apps account ID only for PrivateLink.
+4. **Wait for the handoff.** Tokonoma provisions the cluster (~20 minutes).
+   For public MCP, Tokonoma sends the URL. For private MCP, agree on access
+   and the URL with Tokonoma. Tokonoma sends the client ID and secret only
+   for Cognito and the ingest service name only for PrivateLink.
+5. **PrivateLink only.** Apply `ingest-consumer` in the apps VPC. Copy
    [examples/aws/ingest-consumer-only/main.tf](../../../examples/aws/ingest-consumer-only/main.tf)
    into a working directory and edit the `locals { }` block at the top:
    set `tokonoma_service_name` to the value from step 4, and
@@ -189,13 +189,12 @@ Organizations subaccount recipe), a domain for the MCP endpoint
    }
    ```
    With Cognito, use the client ID and secret from step 4 when prompted.
-7. **Point your apps' OTel collectors** at
+7. **PrivateLink only.** Point your apps' OTel collectors at
    `module.tokonoma_ingest.otel_exporter_endpoint` (port 7281, OTLP gRPC,
    `tls.insecure: true` — PrivateLink keeps traffic inside AWS).
 
-To revoke access later: `./tokonoma-setup --revoke` detaches the policies
-and deletes the role; Tokonoma immediately loses all access. Tokonoma
-handles destroying the platform-side resources.
+`./tokonoma-setup --revoke` closes trust before it removes policies and
+deletes the role. If cleanup fails, check the remaining access and retry.
 
 ## Prerequisites to confirm before they apply
 
@@ -218,9 +217,9 @@ Route53 for public MCP, and VPC endpoint services for PrivateLink.
 
 For BYOC, on the customer side, the prereqs are much smaller:
 - AWS CLI v2, authenticated to the dedicated Tokonoma account, with IAM
-  permissions to create roles
-- `openssl` + `curl` + `bash` for the External ID and role-creation script
-- Terraform `>= 1.6.0` for the small `ingest-consumer` apply
+  permissions to inspect and manage the role, its trust and its policies
+- Python 3.7 or later, `openssl`, `curl` and `bash` for the External ID and role-creation script
+- Terraform `>= 1.6.0` only for PrivateLink (`ingest-consumer`)
 
 ## Optional add-ons (self-managed)
 
@@ -287,10 +286,9 @@ gone — set `auto_cleanup_tokonoma_pvcs_on_destroy = false` and run
 `modules/aws/platform/scripts/cleanup-tokonoma-volumes.sh <cluster>
 <region>` manually before `terraform destroy`.
 
-**BYOC:** the customer revokes the cross-account role with
-`./tokonoma-setup --revoke`; Tokonoma handles destroying the platform side.
-The customer also runs `terraform destroy` on their `ingest-consumer` root
-module to remove the VPC endpoint.
+**BYOC:** Stop senders. For PrivateLink, the customer runs `terraform destroy`
+on each `ingest-consumer` root to remove the endpoints. Tokonoma destroys
+the platform next. The customer runs `./tokonoma-setup --revoke` last.
 
 ## When to redirect to the docs
 

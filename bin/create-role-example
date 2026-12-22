@@ -1,525 +1,359 @@
 #!/bin/bash
-# === Tokonoma IAM role setup ===
-#
-# Creates, updates, or revokes the cross-account IAM role that Tokonoma uses
-# to deploy and operate your dedicated telemetry stack inside your AWS account
-# (BYOC). All AWS calls Tokonoma makes on your infrastructure run under this
-# role; your data never leaves your account.
-#
-# Run this script ONCE in the AWS account you've dedicated to Tokonoma.
-# You must have IAM permissions to create roles and attach policies.
-#
-# -----------------------------------------------------------------------------
-# Permission modes
-# -----------------------------------------------------------------------------
-#
-# Default (no flag):
-#   Attaches the AWS-managed PowerUserAccess + IAMFullAccess policies. This is
-#   broad but excludes account-level IAM user/password/billing management.
-#   Simplest to set up; equivalent in practice to the fine-grained policy for
-#   our provisioning needs.
-#
-# --strict:
-#   Attaches a granular inline policy (TokonomaDeploymentSupport) scoped to
-#   exactly the services Tokonoma's setup uses: EKS, EC2/VPC, IAM (for IRSA
-#   and OIDC provider), CloudFormation (eksctl), S3, ACM, Route53, Cognito,
-#   AutoScaling, ELB, Logs, KMS. Review the POLICY_DOCUMENT below before use.
-#
-# --ip <cidr>:
-#   Only meaningful with --strict. Adds a SourceIp condition to every
-#   statement in the inline policy — the role can only be used from the
-#   given CIDR. Tokonoma will give you our egress IP if you want this.
-#
-# --revoke:
-#   Deletes the role and any policies this script attached. Use when
-#   offboarding from Tokonoma.
-#
-# -----------------------------------------------------------------------------
-# External ID (confused-deputy protection)
-# -----------------------------------------------------------------------------
-#
-# Export EXTERNAL_ID before running (except with --revoke). This is a shared
-# secret that only you and Tokonoma should know — Tokonoma must supply it on
-# every AssumeRole call, so a third party who learns the role ARN alone can't
-# assume the role.
-#
-#   EXTERNAL_ID=$(openssl rand -hex 16)
-#   echo "$EXTERNAL_ID"   # save — you'll send this to Tokonoma
-#
-# Rules: generate randomly, never reuse across customers, share with Tokonoma
-# out of band (not over a public API). Tokonoma stores it in our secrets
-# manager alongside your account config.
-#
-# -----------------------------------------------------------------------------
-# Usage
-# -----------------------------------------------------------------------------
-#
-#   EXTERNAL_ID=<secret> ./create-role-example                 # broad mode
-#   EXTERNAL_ID=<secret> ./create-role-example --strict        # granular
-#   EXTERNAL_ID=<secret> ./create-role-example --strict --ip 203.0.113.10/32
-#   ./create-role-example --revoke                             # tear down
-#
-# After success, send Tokonoma the role ARN (printed at the end) and the
-# External ID via your out-of-band channel.
-#
-set -euo pipefail
+# Keep the standalone download and use Python's standard library for JSON and CIDR validation.
+set -eu
 export AWS_PAGER=""
+exec python3 - "$@" 3<&0 <<'PY'
+import argparse
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
 
-# -----------------------------------------------------------------------------
-# Config
-# -----------------------------------------------------------------------------
+sys.stdin = os.fdopen(3)
+role = "TokonomaDeploymentAccess"
+name = "TokonomaDeploymentSupport"
+operator = "arn:aws:iam::853962316687:root"
+legacy = {"arn:aws:iam::aws:policy/PowerUserAccess", "arn:aws:iam::aws:policy/IAMFullAccess"}
+parser = argparse.ArgumentParser(prog="create-role-example", allow_abbrev=False,
+                                 description="Install scoped deployment access. Export EXTERNAL_ID first.")
+parser.add_argument("--strict", action="store_true", help="Alias for the scoped default")
+parser.add_argument("--cluster", help="EKS cluster name (defaults to an interactive prompt)")
+parser.add_argument("--region", default=os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION"))
+parser.add_argument("--irsa", action="store_true", help="Allow OIDC setup for S3 access or the load balancer controller")
+parser.add_argument("--cognito", action="store_true", help="Allow Cognito user pool setup")
+parser.add_argument("--domain", help="Public MCP hostname")
+parser.add_argument("--zone-id", help="Route 53 hosted zone for --domain")
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument("--ip", type=ipaddress.ip_network, help="Limit access to this source CIDR")
+mode.add_argument("--remove-ip", action="store_true", help="Remove the source IP limit")
+mode.add_argument("--revoke", action="store_true", help="Close trust and delete the role")
+args = parser.parse_args()
+external = os.environ.pop("EXTERNAL_ID", "")
 
-TOKONOMA_ACCOUNT="853962316687"
-ROLE_NAME="TokonomaDeploymentAccess"
-POLICY_NAME="TokonomaDeploymentSupport"
-STRICT_MODE=false
-REVOKE_MODE=false
-SOURCE_IP_CIDR=""
 
-# -----------------------------------------------------------------------------
-# Argument parsing
-# -----------------------------------------------------------------------------
+def check(ok, message="Unexpected role state. Check trust, boundary and policies."):
+    if not ok:
+        sys.exit(message)
 
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --strict) STRICT_MODE=true;  shift ;;
-    --revoke) REVOKE_MODE=true;  shift ;;
-    --ip)     SOURCE_IP_CIDR="$2"; shift 2 ;;
-    -h|--help) sed -n '2,/^set -/p' "$0" | sed 's/^# \{0,1\}//;/^set -/d'; exit 0 ;;
-    *) echo "Unknown argument: $1" >&2; exit 1 ;;
-  esac
-done
 
-if [ "$REVOKE_MODE" = false ] && [ -z "${EXTERNAL_ID:-}" ]; then
-  echo "ERROR: EXTERNAL_ID is not set."
-  echo
-  echo "Generate a random secret and share it with Tokonoma out of band:"
-  echo "  EXTERNAL_ID=\$(openssl rand -hex 16)"
-  echo "  echo \$EXTERNAL_ID"
-  echo
-  echo "Then re-run:"
-  echo "  EXTERNAL_ID=\$EXTERNAL_ID $0 $*"
-  exit 1
-fi
+def compact(doc):
+    return json.dumps(doc, separators=(",", ":"))
 
-if [ -n "$SOURCE_IP_CIDR" ] && [ "$STRICT_MODE" = false ]; then
-  echo "ERROR: --ip is only meaningful with --strict." >&2
-  exit 1
-fi
 
-# -----------------------------------------------------------------------------
-# Trust policy
-# -----------------------------------------------------------------------------
+def document(*rules):
+    return {"Version": "2012-10-17", "Statement": list(rules)}
 
-TRUST_POLICY_DOCUMENT='{
-  "Version": "2012-10-17",
-  "Statement": [{
-    "Sid": "TokonomaAssume",
-    "Effect": "Allow",
-    "Principal": { "AWS": "arn:aws:iam::'"$TOKONOMA_ACCOUNT"':root" },
-    "Action": "sts:AssumeRole",
-    "Condition": {
-      "StringEquals": { "sts:ExternalId": "'"${EXTERNAL_ID:-}"'" }
-    }
-  }]
-}'
 
-# -----------------------------------------------------------------------------
-# Strict-mode inline policy
-# -----------------------------------------------------------------------------
+deny = {"Effect": "Deny", "Principal": "*", "Action": "sts:AssumeRole"}
+closed = document(deny)
+pending_ip = document({**deny, "Sid": "RequireSourceIp"})
 
-if [ -n "$SOURCE_IP_CIDR" ]; then
-  IP_CONDITION=',"Condition":{"IpAddress":{"aws:SourceIp":"'"$SOURCE_IP_CIDR"'"}}'
-else
-  IP_CONDITION=""
-fi
 
-TOKONOMA_POLICY_DOCUMENT='{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "TokonomaReadOnly",
-      "Effect": "Allow",
-      "Action": [
-        "iam:GetOpenIDConnectProvider",
-        "iam:GetPolicy",
-        "iam:GetPolicyVersion",
-        "iam:GetRole",
-        "iam:GetRolePolicy",
-        "iam:ListAttachedRolePolicies",
-        "iam:ListInstanceProfilesForRole",
-        "iam:ListOpenIDConnectProviders",
-        "iam:ListPolicyVersions",
-        "iam:ListRolePolicies",
-        "iam:ListRoles",
-        "acm:DescribeCertificate",
-        "acm:ListCertificates",
-        "acm:ListTagsForCertificate",
-        "autoscaling:DescribeAutoScalingGroups",
-        "autoscaling:DescribeLaunchConfigurations",
-        "autoscaling:DescribeScalingActivities",
-        "autoscaling:DescribeTags",
-        "cloudformation:DescribeStacks",
-        "cloudformation:DescribeStackEvents",
-        "cloudformation:DescribeStackResource",
-        "cloudformation:DescribeStackResources",
-        "cloudformation:GetTemplate",
-        "cloudformation:GetTemplateSummary",
-        "cloudformation:ListStacks",
-        "cloudformation:ListStackResources",
-        "cognito-idp:DescribeResourceServer",
-        "cognito-idp:DescribeUserPool",
-        "cognito-idp:DescribeUserPoolClient",
-        "cognito-idp:DescribeUserPoolDomain",
-        "cognito-idp:ListResourceServers",
-        "cognito-idp:ListUserPools",
-        "cognito-idp:ListUserPoolClients",
-        "ec2:DescribeAccountAttributes",
-        "ec2:DescribeAddresses",
-        "ec2:DescribeAddressesAttribute",
-        "ec2:DescribeAvailabilityZones",
-        "ec2:DescribeFlowLogs",
-        "ec2:DescribeImages",
-        "ec2:DescribeInstances",
-        "ec2:DescribeInstanceTypes",
-        "ec2:DescribeInternetGateways",
-        "ec2:DescribeKeyPairs",
-        "ec2:DescribeLaunchTemplates",
-        "ec2:DescribeLaunchTemplateVersions",
-        "ec2:DescribeManagedPrefixLists",
-        "ec2:DescribeNatGateways",
-        "ec2:DescribeNetworkAcls",
-        "ec2:DescribeNetworkInterfaces",
-        "ec2:DescribeRouteTables",
-        "ec2:DescribeSecurityGroups",
-        "ec2:DescribeSecurityGroupRules",
-        "ec2:DescribeSubnets",
-        "ec2:DescribeTags",
-        "ec2:DescribeVolumes",
-        "ec2:DescribeVpcs",
-        "ec2:DescribeVpcAttribute",
-        "ec2:DescribeVpcEndpoints",
-        "eks:DescribeAccessEntry",
-        "eks:DescribeAddon",
-        "eks:DescribeAddonVersions",
-        "eks:DescribeCluster",
-        "eks:DescribeNodegroup",
-        "eks:DescribeUpdate",
-        "eks:ListAddons",
-        "eks:ListAssociatedAccessPolicies",
-        "eks:ListClusters",
-        "eks:ListNodegroups",
-        "elasticloadbalancing:DescribeListeners",
-        "elasticloadbalancing:DescribeLoadBalancers",
-        "elasticloadbalancing:DescribeRules",
-        "elasticloadbalancing:DescribeTags",
-        "elasticloadbalancing:DescribeTargetGroups",
-        "kms:DescribeKey",
-        "kms:ListAliases",
-        "logs:DescribeLogGroups",
-        "logs:ListTagsForResource",
-        "route53:GetChange",
-        "route53:GetHostedZone",
-        "route53:ListHostedZones",
-        "route53:ListResourceRecordSets",
-        "route53:ListTagsForResource",
-        "s3:GetAccelerateConfiguration",
-        "s3:GetBucketAcl",
-        "s3:GetBucketCORS",
-        "s3:GetBucketLogging",
-        "s3:GetBucketObjectLockConfiguration",
-        "s3:GetBucketPolicy",
-        "s3:GetBucketPublicAccessBlock",
-        "s3:GetBucketRequestPayment",
-        "s3:GetBucketTagging",
-        "s3:GetBucketVersioning",
-        "s3:GetBucketWebsite",
-        "s3:GetEncryptionConfiguration",
-        "s3:GetLifecycleConfiguration",
-        "s3:GetObject",
-        "s3:GetReplicationConfiguration",
-        "s3:ListAllMyBuckets",
-        "s3:ListBucket",
-        "sts:GetCallerIdentity"
-      ],
-      "Resource": "*"'"$IP_CONDITION"'
-    },
-    {
-      "Sid": "TokonomaProvisionCreate",
-      "Effect": "Allow",
-      "Action": [
-        "iam:CreateOpenIDConnectProvider",
-        "iam:CreatePolicy",
-        "iam:CreatePolicyVersion",
-        "iam:CreateRole",
-        "iam:PassRole",
-        "iam:PutRolePolicy",
-        "acm:RequestCertificate",
-        "autoscaling:CreateAutoScalingGroup",
-        "autoscaling:CreateLaunchConfiguration",
-        "autoscaling:CreateOrUpdateTags",
-        "autoscaling:SuspendProcesses",
-        "autoscaling:ResumeProcesses",
-        "cloudformation:CreateStack",
-        "cloudformation:CreateChangeSet",
-        "cognito-idp:CreateResourceServer",
-        "cognito-idp:CreateUserPool",
-        "cognito-idp:CreateUserPoolClient",
-        "cognito-idp:CreateUserPoolDomain",
-        "ec2:AllocateAddress",
-        "ec2:AssociateAddress",
-        "ec2:AttachInternetGateway",
-        "ec2:CreateInternetGateway",
-        "ec2:CreateLaunchTemplate",
-        "ec2:CreateLaunchTemplateVersion",
-        "ec2:CreateNatGateway",
-        "ec2:CreateNetworkAclEntry",
-        "ec2:CreateRoute",
-        "ec2:CreateRouteTable",
-        "ec2:CreateSecurityGroup",
-        "ec2:CreateSubnet",
-        "ec2:CreateVolume",
-        "ec2:CreateVpc",
-        "ec2:CreateVpcEndpoint",
-        "ec2:RunInstances",
-        "eks:CreateAccessEntry",
-        "eks:CreateAddon",
-        "eks:CreateCluster",
-        "eks:CreateNodegroup",
-        "kms:CreateAlias",
-        "kms:CreateKey",
-        "logs:CreateLogGroup",
-        "route53:ChangeResourceRecordSets",
-        "s3:CreateBucket",
-        "s3:PutBucketVersioning",
-        "s3:PutObject"
-      ],
-      "Resource": "*"'"$IP_CONDITION"'
-    },
-    {
-      "Sid": "TokonomaProvisionUpdate",
-      "Effect": "Allow",
-      "Action": [
-        "iam:AttachRolePolicy",
-        "iam:SetDefaultPolicyVersion",
-        "iam:TagOpenIDConnectProvider",
-        "iam:TagPolicy",
-        "iam:TagRole",
-        "iam:UpdateAssumeRolePolicy",
-        "acm:AddTagsToCertificate",
-        "autoscaling:UpdateAutoScalingGroup",
-        "cloudformation:UpdateStack",
-        "cloudformation:ExecuteChangeSet",
-        "cognito-idp:UpdateResourceServer",
-        "cognito-idp:UpdateUserPool",
-        "cognito-idp:UpdateUserPoolClient",
-        "ec2:AssociateRouteTable",
-        "ec2:AuthorizeSecurityGroupEgress",
-        "ec2:AuthorizeSecurityGroupIngress",
-        "ec2:AttachVolume",
-        "ec2:CreateTags",
-        "ec2:ModifySubnetAttribute",
-        "ec2:ModifyVpcAttribute",
-        "eks:AssociateAccessPolicy",
-        "eks:TagResource",
-        "eks:UpdateAddon",
-        "eks:UpdateClusterConfig",
-        "eks:UpdateClusterVersion",
-        "eks:UpdateNodegroupConfig",
-        "eks:UpdateNodegroupVersion",
-        "kms:PutKeyPolicy",
-        "kms:TagResource",
-        "logs:PutRetentionPolicy",
-        "logs:TagResource",
-        "route53:ChangeTagsForResource",
-        "s3:PutBucketPolicy",
-        "s3:PutBucketPublicAccessBlock",
-        "s3:PutBucketTagging",
-        "s3:PutEncryptionConfiguration",
-        "s3:PutLifecycleConfiguration"
-      ],
-      "Resource": "*"'"$IP_CONDITION"'
-    },
-    {
-      "Sid": "TokonomaProvisionDelete",
-      "Effect": "Allow",
-      "Action": [
-        "iam:DeleteOpenIDConnectProvider",
-        "iam:DeletePolicy",
-        "iam:DeletePolicyVersion",
-        "iam:DeleteRole",
-        "iam:DeleteRolePolicy",
-        "iam:DetachRolePolicy",
-        "acm:DeleteCertificate",
-        "autoscaling:DeleteAutoScalingGroup",
-        "autoscaling:DeleteLaunchConfiguration",
-        "autoscaling:DeleteTags",
-        "cloudformation:DeleteStack",
-        "cognito-idp:DeleteResourceServer",
-        "cognito-idp:DeleteUserPool",
-        "cognito-idp:DeleteUserPoolClient",
-        "cognito-idp:DeleteUserPoolDomain",
-        "ec2:DeleteInternetGateway",
-        "ec2:DeleteLaunchTemplate",
-        "ec2:DeleteNatGateway",
-        "ec2:DeleteNetworkAclEntry",
-        "ec2:DeleteRoute",
-        "ec2:DeleteRouteTable",
-        "ec2:DeleteSecurityGroup",
-        "ec2:DeleteSubnet",
-        "ec2:DeleteVolume",
-        "ec2:DeleteVpc",
-        "ec2:DetachInternetGateway",
-        "ec2:DetachVolume",
-        "ec2:DisassociateAddress",
-        "ec2:DisassociateRouteTable",
-        "ec2:ReleaseAddress",
-        "ec2:RevokeSecurityGroupEgress",
-        "ec2:RevokeSecurityGroupIngress",
-        "ec2:TerminateInstances",
-        "eks:DeleteAccessEntry",
-        "eks:DeleteAddon",
-        "eks:DeleteCluster",
-        "eks:DeleteNodegroup",
-        "eks:DisassociateAccessPolicy",
-        "kms:DeleteAlias",
-        "logs:DeleteLogGroup",
-        "route53:DeleteHostedZone",
-        "s3:DeleteBucket",
-        "s3:DeleteObject"
-      ],
-      "Resource": "*"'"$IP_CONDITION"'
-    }
-  ]
-}'
+def trust(value, ip):
+    cond = {"StringEquals": {"sts:ExternalId": value}}
+    if ip:
+        cond["IpAddress"] = {"aws:SourceIp": ip}
+    return document({"Sid": "TokonomaAssume", "Effect": "Allow", "Principal": {"AWS": operator},
+                     "Action": "sts:AssumeRole", "Condition": cond})
 
-# -----------------------------------------------------------------------------
-# Functions
-# -----------------------------------------------------------------------------
 
-get_user_consent() {
-  echo "AWS environment:"
-  aws sts get-caller-identity
-  echo
-  echo "This script will perform the following actions in your AWS account:"
-  echo "  1. Create (or update) IAM role '$ROLE_NAME'"
-  if [ "$STRICT_MODE" = true ]; then
-    echo "  2. Attach granular inline policy '$POLICY_NAME'"
-    if [ -n "$SOURCE_IP_CIDR" ]; then
-      echo "     (scoped to source IP $SOURCE_IP_CIDR)"
-    fi
-  else
-    echo "  2. Attach managed policies PowerUserAccess and IAMFullAccess"
-  fi
-  echo "  3. Configure trust so only Tokonoma account $TOKONOMA_ACCOUNT can assume it"
-  echo "     (gated on your External ID)"
-  echo
-  read -p "Proceed? (y/n): " consent
-  case $consent in
-    [Yy]*) ;;
-    *) echo "Cancelled."; exit 1;;
-  esac
-}
+def policy(c, region, domain, zone, ip, irsa, cognito):
+    check(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", c) and re.fullmatch(r"[a-z]+(-[a-z]+)+-\d+", region),
+          "Check the cluster name and region.")
+    check(len(c) <= 28, "Use at most 28 cluster characters for the load balancer controller role.")
+    rules = []
 
-create_or_update_role() {
-  if aws iam get-role --role-name "$ROLE_NAME" >/dev/null 2>&1; then
-    echo "Role '$ROLE_NAME' exists — updating trust policy..."
-    aws iam update-assume-role-policy \
-      --role-name "$ROLE_NAME" \
-      --policy-document "$TRUST_POLICY_DOCUMENT"
-  else
-    echo "Creating IAM role '$ROLE_NAME'..."
-    aws iam create-role \
-      --role-name "$ROLE_NAME" \
-      --assume-role-policy-document "$TRUST_POLICY_DOCUMENT" \
-      --description "Tokonoma cross-account deployment and operations access" \
-      >/dev/null
-  fi
-}
+    def allow(service, actions, resources, condition=None):
+        rule = {"Effect": "Allow", "Action": [a if ":" in a else service + ":" + a for a in actions.split()], "Resource": resources}
+        if condition:
+            rule["Condition"] = condition
+        rules.append(rule)
 
-attach_policies() {
-  if [ "$STRICT_MODE" = true ]; then
-    echo "Detaching broad managed policies if present..."
-    aws iam detach-role-policy --role-name "$ROLE_NAME" \
-      --policy-arn arn:aws:iam::aws:policy/PowerUserAccess 2>/dev/null || true
-    aws iam detach-role-policy --role-name "$ROLE_NAME" \
-      --policy-arn arn:aws:iam::aws:policy/IAMFullAccess 2>/dev/null || true
-    echo "Attaching granular inline policy '$POLICY_NAME'..."
-    # Use a tempfile to avoid command-line length limits.
-    TMP_POLICY=$(mktemp)
-    printf '%s' "$TOKONOMA_POLICY_DOCUMENT" > "$TMP_POLICY"
-    aws iam put-role-policy \
-      --role-name "$ROLE_NAME" \
-      --policy-name "$POLICY_NAME" \
-      --policy-document "file://$TMP_POLICY"
-    rm -f "$TMP_POLICY"
-  else
-    echo "Removing granular inline policy if present..."
-    aws iam delete-role-policy --role-name "$ROLE_NAME" \
-      --policy-name "$POLICY_NAME" 2>/dev/null || true
-    echo "Attaching PowerUserAccess + IAMFullAccess..."
-    aws iam attach-role-policy --role-name "$ROLE_NAME" \
-      --policy-arn arn:aws:iam::aws:policy/PowerUserAccess
-    aws iam attach-role-policy --role-name "$ROLE_NAME" \
-      --policy-arn arn:aws:iam::aws:policy/IAMFullAccess
-  fi
-}
+    regional = {"aws:RequestedRegion": region}
+    request = {"aws:RequestTag/Cluster": c}
+    new = {"StringEquals": {**request, **regional}}
+    owned = {"StringEquals": {"aws:ResourceTag/Cluster": c}}
+    arn = f":{region}:{account}:"
+    ec2 = "arn:aws:ec2" + arn
+    eks = "arn:aws:eks" + arn
+    iam = f"arn:aws:iam::{account}:"
+    creates = "CreateCluster kms:CreateKey"
+    if cognito:
+        creates += " cognito-idp:CreateUserPool"
+    allow("eks", creates, "*", new)
+    # Group name-scoped actions on distinct resource types to fit the inline policy.
+    named = [eks + x for x in (f"cluster/{c}", f"nodegroup/{c}/workers-*/*", f"addon/{c}/*",
+                                f"access-entry/{c}/*", f"podidentityassociation/{c}/*")]
+    actions = """eks:DescribeCluster eks:UpdateCluster* eks:DeleteCluster eks:DescribeUpdate
+          eks:*Nodegroup eks:UpdateNodegroup* eks:*Addon eks:*AccessEntry
+          eks:*AccessPolic* eks:*PodIdentityAssociation eks:*TagResource"""
 
-revoke_role_and_policies() {
-  echo "AWS environment:"
-  aws sts get-caller-identity
-  echo
-  echo "This will perform the following DESTRUCTIVE actions:"
-  echo "  1. Detach PowerUserAccess and IAMFullAccess from '$ROLE_NAME' (if present)"
-  echo "  2. Delete inline policy '$POLICY_NAME' from '$ROLE_NAME' (if present)"
-  echo "  3. Delete IAM role '$ROLE_NAME'"
-  echo
-  read -p "Are you sure? (y/n): " consent
-  case $consent in
-    [Yy]*) ;;
-    *) echo "Cancelled."; exit 1;;
-  esac
+    allow("ec2", """Describe*s DescribeVpc* DescribeAddresses*
+          kms:ListAliases cognito-idp:DescribeUserPoolDomain
+          elasticloadbalancing:Describe*""",
+          "*", {"StringEquals": regional})
+    creates = """CreateVpc CreateSubnet CreateInternetGateway AllocateAddress CreateNatGateway
+          CreateRouteTable CreateSecurityGroup CreateLaunchTemplate CreateVpcEndpoint
+          CreateVpcEndpointServiceConfiguration RunInstances"""
+    allow("ec2", creates, ec2 + "*", {"StringEquals": request})
+    allow("ec2", "CreateTags", ec2 + "*", {"StringEquals": request, "Null": {"ec2:CreateAction": "false"}})
 
-  echo "Detaching managed policies..."
-  aws iam detach-role-policy --role-name "$ROLE_NAME" \
-    --policy-arn arn:aws:iam::aws:policy/PowerUserAccess 2>/dev/null || true
-  aws iam detach-role-policy --role-name "$ROLE_NAME" \
-    --policy-arn arn:aws:iam::aws:policy/IAMFullAccess 2>/dev/null || true
+    # Keep access to tagged resources for upgrades that remove the last consumer.
+    oidc = iam + f"oidc-provider/oidc.eks.{region}.amazonaws.com/id/*"
+    pool = "arn:aws:cognito-idp" + arn + "userpool/*"
+    tagged = [pool, oidc]
+    first_tags = []
+    if irsa or domain:
+        first_tags += ["iam:CreateOpenIDConnectProvider", "iam:TagOpenIDConnectProvider"]
+    if cognito:
+        first_tags.append("cognito-idp:TagResource")
+    if domain:
+        tagged.append("arn:aws:acm" + arn + "certificate/*")
+        first_tags.append("acm:AddTagsToCertificate")
+    if first_tags:
+        # Standalone tagging can also claim a resource with no Cluster tag.
+        allow("iam", " ".join(first_tags), tagged, {
+            "StringEquals": {**request, "aws:RequestTag/ManagedBy": "terraform", "aws:RequestTag/Customer": c},
+            "Null": {"aws:ResourceTag/Cluster": "true"},
+            "ForAllValues:StringEquals": {"aws:TagKeys": ["Cluster", "ManagedBy", "Customer", "Name"]}})
+    existing = tagged + [ec2 + "*", "arn:aws:secretsmanager" + arn + "secret:tokonoma/*"]
+    changes = """CreateSubnet CreateRouteTable CreateNatGateway *SecurityGroup *VpcEndpoint
+          ModifyVpcAttribute DeleteVpc ModifySubnetAttribute DeleteSubnet *InternetGateway
+          DisassociateAddress ReleaseAddress DeleteNatGateway
+          *ssociateRouteTable ReplaceRouteTableAssociation DeleteRouteTable
+          CreateRoute ReplaceRoute DeleteRoute
+          *SecurityGroup*gress
+          DeleteVpcEndpoints *VpcEndpointServiceConfig* ModifyVpcEndpointServicePermissions
+          *LaunchTemplate* *Tags RunInstances
+          iam:*OpenIDConnectProvider* secretsmanager:DescribeSecret
+          cognito-idp:*UserPool cognito-idp:GetUserPoolMfaConfig cognito-idp:*ResourceServer cognito-idp:*UserPoolClient
+          cognito-idp:*UserPoolDomain cognito-idp:*TagResource"""
+    if domain:
+        changes += " acm:DescribeCertificate acm:*Tags*Certificate acm:DeleteCertificate"
+    allow("ec2", changes, existing, owned)
+    allow("ec2", "*Tags *SecurityGroup*gress", ec2 + "security-group/*",
+          {"StringEquals": {f"ec2:ResourceTag/kubernetes.io/cluster/{c}": "owned"}})
+    allow("ec2", "RunInstances", f"arn:aws:ec2:{region}::image/*",
+          {"ArnLike": {"ec2:LaunchTemplate": ec2 + "launch-template/*"}})
 
-  echo "Removing inline policy..."
-  aws iam delete-role-policy --role-name "$ROLE_NAME" \
-    --policy-name "$POLICY_NAME" 2>/dev/null || true
+    roles = [iam + "role/" + x for x in (c + "-cluster-*", "workers-eks-node-group-*",
+             "AmazonEKS_EBS_CSI_DriverRole_" + c, "TokonomaS3AccessRole-" + c,
+             "AmazonEKSLoadBalancerControllerRole-" + c)]
+    policies = [iam + "policy/" + x for x in (c + "-cluster-ClusterEncryption*", "TokonomaS3Access-" + c,
+                "AWSLoadBalancerControllerIAMPolicy-" + c)]
+    allow("iam", "GetRole", iam + "role/" + role)
+    named += roles + policies
+    actions += """ CreateRole GetRole ListRole* GetRolePolicy ListAttachedRolePolicies
+          ListInstanceProfilesForRole UpdateAssumeRolePolicy *TagRole DeleteRole
+          CreatePolicy* GetPolicy* ListPolicy* *TagPolicy DeletePolicy*"""
+    managed = ["arn:aws:iam::aws:policy/" + x for x in ("AmazonEKSClusterPolicy", "AmazonEKSWorkerNodePolicy",
+               "AmazonEC2ContainerRegistryReadOnly", "AmazonEKS_CNI_Policy", "AmazonEBSCSIDriverEKSClusterScopedPolicy")]
+    allow("iam", "AttachRolePolicy DetachRolePolicy", roles, {"ArnLike": {"iam:PolicyARN": policies + managed}})
+    allow("iam", "PassRole", roles[:2], {"StringEquals": {"iam:PassedToService": ["eks.amazonaws.com", "ec2.amazonaws.com"]}})
+    allow("iam", "PassRole", roles[2], {"StringEquals": {"iam:PassedToService": "pods.eks.amazonaws.com"}})
+    allow("iam", "CreateServiceLinkedRole", iam + "role/aws-service-role/*",
+          {"StringEquals": {"iam:AWSServiceName": ["eks.amazonaws.com", "eks-nodegroup.amazonaws.com"]}})
+    kms = "arn:aws:kms" + arn
+    alias = "alias/eks/" + c
+    named += [kms + alias, "arn:aws:logs" + arn + f"log-group:/aws/eks/{c}/cluster"]
+    actions += " kms:*Alias logs:ListTagsForResource s3:CreateBucket"
+    buckets = ["arn:aws:s3:::" + c + "-tokonoma-" + t for t in ("indexes", "attachments")]
+    named += buckets
+    allow("s3", """DeleteBucket ListBucket* ListTagsForResource *TagResource
+          GetBucket* PutBucketTagging Get*Configuration PutBucketOwnershipControls
+          PutBucketPublicAccessBlock PutLifecycleConfiguration DeleteObject DeleteObjectVersion""",
+          buckets + [b + "/*" for b in buckets], {"StringEquals": {"s3:ResourceAccount": account}})
+    if domain or zone:
+        check(re.fullmatch(r"[a-z0-9.-]+", domain) and re.fullmatch(r"Z[A-Z0-9]+", zone),
+              "Specify both --domain and --zone-id.")
+        allow("acm", "RequestCertificate", "*", {**new, "ForAllValues:StringEquals": {"acm:DomainNames": domain}})
+        hosted = "arn:aws:route53:::hostedzone/" + zone
+        named += [hosted, "arn:aws:route53:::change/*"]
+        actions += " route53:GetChange route53:GetHostedZone route53:ListResourceRecordSets"
+        allow("route53", "ChangeResourceRecordSets", hosted, {"ForAllValues:StringLike": {
+            "route53:ChangeResourceRecordSetsNormalizedRecordNames": [domain, "_*." + domain],
+            "route53:ChangeResourceRecordSetsRecordTypes": ["A", "CNAME"]}})
+    allow("iam", actions, named)
+    # Tagged CreateKey needs TagResource. These tags can also be set on existing keys.
+    allow("kms", "TagResource", kms + "key/*", {
+        "StringEquals": {**request, "aws:RequestTag/ManagedBy": "terraform"},
+        "ForAllValues:StringEquals": {"aws:TagKeys": ["Cluster", "ManagedBy", "Customer"]}})
+    # The new key's own administrator policy must authorize rotation and the first alias.
+    allow("kms", """DescribeKey GetKeyPolicy GetKeyRotationStatus ListResourceTags CreateGrant
+          PutKeyPolicy *KeyRotation UpdateKeyDescription UntagResource
+          DisableKey ScheduleKeyDeletion UpdateAlias DeleteAlias""", kms + "key/*",
+          {"ForAnyValue:StringEquals": {"kms:ResourceAliases": alias}})
+    # Forwarded service calls lose the source IP. Trust still checks the caller.
+    if ip:
+        rules.append({"Effect": "Deny", "Action": "*", "Resource": "*",
+                      "Condition": {"NotIpAddress": {"aws:SourceIp": ip}, "Bool": {"aws:ViaAWSService": "false"}}})
+    return document(*rules)
 
-  echo "Deleting role..."
-  aws iam delete-role --role-name "$ROLE_NAME" 2>/dev/null || {
-    echo "Role '$ROLE_NAME' could not be deleted (may not exist or still in use)."
-    exit 1
-  }
 
-  echo
-  echo "Revocation complete. Tokonoma can no longer access your account."
-}
+def aws(service, op, *options):
+    result = subprocess.run(["aws", service, op, *options, "--output", "json"], capture_output=True, text=True)
+    if result.returncode:
+        if op == "get-role" and "(NoSuchEntity)" in result.stderr:
+            return None
+        error = re.search(r"An error occurred \(([a-zA-Z0-9.]+)\)", result.stderr)
+        reason = error.group(1) if error else f"exit {result.returncode}"
+        sys.exit(f"AWS {op} failed ({reason}). Check credentials, permissions and IAM state.")
+    return json.loads(result.stdout or "{}")
 
-# -----------------------------------------------------------------------------
-# Main
-# -----------------------------------------------------------------------------
 
-if [ "$REVOKE_MODE" = true ]; then
-  revoke_role_and_policies
-  exit 0
-fi
+def iam(op, *options):
+    return aws("iam", op, "--role-name", role, *options)
 
-get_user_consent
-create_or_update_role
-attach_policies
 
-ROLE_ARN=$(aws iam get-role --role-name "$ROLE_NAME" --query 'Role.Arn' --output text)
+def write(op, doc, *options):
+    # Keep the External ID out of process arguments and logs.
+    flag = "--assume-role-policy-document" if op == "create-role" else "--policy-document"
+    with tempfile.NamedTemporaryFile(mode="w") as f:
+        f.write(compact(doc))
+        f.flush()
+        iam(op, *options, flag, "file://" + f.name)
 
-echo
-echo "============================================================================="
-echo "Done. Send Tokonoma the following, via your out-of-band channel:"
-echo
-echo "  Role ARN:    $ROLE_ARN"
-echo "  External ID: $EXTERNAL_ID"
-echo
-echo "============================================================================="
+
+def inline():
+    return iam("get-role-policy", "--policy-name", name)["PolicyDocument"]
+
+
+def attachments():
+    return {p["PolicyArn"] for p in iam("list-attached-role-policies")["AttachedPolicies"]}
+
+
+def inspect_policy(doc):
+    rules = doc["Statement"]
+    if rules[0].get("Sid") == "TokonomaReadOnly":
+        # Match the complete v0.18.0 --strict policy after checking its optional IP condition.
+        ip = rules[0].get("Condition", {}).get("IpAddress", {}).get("aws:SourceIp")
+        original = json.loads(json.dumps(doc))
+        for rule in original["Statement"]:
+            check(rule.pop("Condition", None) == ({"IpAddress": {"aws:SourceIp": ip}} if ip else None))
+        digest = hashlib.sha256(json.dumps(original, sort_keys=True).encode()).hexdigest()
+        check(digest == "19d543472391ef1137a74e8b317ea80e355ad0037c1a0782ec8f79e20ce51ca4")
+    else:
+        scope = rules[0]["Condition"]["StringEquals"]
+        ip = rules[-1].get("Condition", {}).get("NotIpAddress", {}).get("aws:SourceIp")
+        domain = zone = ""
+        for rule in rules:
+            if "acm:RequestCertificate" in rule["Action"]:
+                domain = rule["Condition"]["ForAllValues:StringEquals"]["acm:DomainNames"]
+            if "route53:GetHostedZone" in rule["Action"]:
+                zone = next(r.split("/")[-1] for r in rule["Resource"] if ":hostedzone/" in r)
+        irsa = any("iam:CreateOpenIDConnectProvider" in rule["Action"] for rule in rules)
+        cognito = "cognito-idp:CreateUserPool" in rules[0]["Action"]
+        check(doc == policy(scope["aws:RequestTag/Cluster"], scope["aws:RequestedRegion"],
+                            domain, zone, ip, irsa, cognito))
+    if ip is not None:
+        check(isinstance(ip, str))
+        ipaddress.ip_network(ip)
+    return ip
+
+
+def main():
+    result = iam("get-role")
+    current = previous = ip = policy_ip = None
+    managed = set()
+    if result is not None:
+        info = result["Role"]
+        current = info["AssumeRolePolicyDocument"]
+        managed = attachments()
+        names = iam("list-role-policies")["PolicyNames"]
+        check(info["Arn"] == role_arn and "PermissionsBoundary" not in info)
+        check(managed <= legacy and names in ([], [name]))
+        if names:
+            previous = inline()
+            ip = policy_ip = inspect_policy(previous)
+        if current not in (closed, pending_ip):
+            cond = current["Statement"][0]["Condition"]
+            old_id = cond["StringEquals"]["sts:ExternalId"]
+            old_ip = cond.get("IpAddress", {}).get("aws:SourceIp")
+            check(isinstance(old_id, str) and old_id and current == trust(old_id, old_ip))
+            if old_ip:
+                check(isinstance(old_ip, str))
+                ipaddress.ip_network(old_ip)
+                check(not ip or ip == old_ip or args.revoke or args.ip or args.remove_ip,
+                      "IP limits differ. Retry with --ip or --remove-ip.")
+                ip = old_ip
+    elif args.revoke:
+        print("Role already absent.")
+        return
+
+    print("AWS caller:", caller["Arn"])
+    if args.revoke:
+        print("Close trust, remove policies and delete", role_arn)
+    else:
+        cluster = args.cluster or input("EKS cluster name: ").strip()
+        region = args.region or input("AWS region: ").strip()
+        if args.ip:
+            ip = str(args.ip)
+        elif args.remove_ip:
+            ip = None
+        check(current != pending_ip or ip or args.remove_ip, "Retry with --ip or --remove-ip.")
+        desired = policy(cluster, region, args.domain or "", args.zone_id or "", ip, args.irsa, args.cognito)
+        check(len(compact(desired)) <= 10240, "Policy exceeds the IAM role limit. No changes made.")
+        target = trust(external, ip)
+        print(f"Install scoped access for {cluster} in {region} on {role_arn}. Source IP: {ip or 'unrestricted'}")
+        if args.domain:
+            print("Public endpoint:", args.domain, "Zone:", args.zone_id)
+        if args.irsa or args.domain or args.cognito:
+            print("Use these flags only in a dedicated AWS account. The role can tag unrelated resources "
+                  "without a Cluster tag, then read Cognito app client secrets or delete resources. See the BYOC guide.")
+        if managed:
+            print("Remove legacy managed policies after verification.")
+    check(input("Proceed? (y/n): ").lower() in ("y", "yes"), "Cancelled.")
+
+    if args.revoke or current != target or previous != desired or managed:
+        # Preserve a retry guard if the IP limit is not yet in the inline policy.
+        hold = pending_ip if not args.revoke and ip and not policy_ip else closed
+        if result is None:
+            write("create-role", hold)
+        elif current != hold and current != pending_ip:
+            write("update-assume-role-policy", hold)
+        else:
+            hold = current
+        current = iam("get-role")["Role"]["AssumeRolePolicyDocument"]
+        check(current == hold, "Trust closure not confirmed. Policies unchanged. Retry.")
+    if not args.revoke:
+        if previous != desired:
+            write("put-role-policy", desired, "--policy-name", name)
+        check(inline() == desired, "Policy verification failed. Attachments unchanged. Retry setup.")
+
+    for arn in sorted(managed):
+        iam("detach-role-policy", "--policy-arn", arn)
+    if managed:
+        check(not attachments(), "Managed policies remain. Check the role and retry.")
+    if args.revoke:
+        if previous:
+            iam("delete-role-policy", "--policy-name", name)
+        iam("delete-role")
+        print("Deployment role deleted.")
+    else:
+        if current != target:
+            write("update-assume-role-policy", target)
+        print("Role ARN:", role_arn)
+
+
+if not args.revoke:
+    check(re.fullmatch(r"[\w+=,.@:/-]{2,1224}", external, re.ASCII), "Set a valid EXTERNAL_ID.")
+caller = aws("sts", "get-caller-identity")
+account = caller["Account"]
+role_arn = f"arn:aws:iam::{account}:role/{role}"
+try:
+    main()
+except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+    sys.exit("Unexpected IAM response or policy. Check the role before retrying.")
+except SystemExit:
+    if args.revoke:
+        print("Revocation incomplete. Check remaining access before retrying --revoke.", file=sys.stderr)
+        result = iam("get-role")
+        if result is not None:
+            print("Trust closed:", result["Role"]["AssumeRolePolicyDocument"] in (closed, pending_ip),
+                  "Managed:", sorted(attachments()), "Inline:", iam("list-role-policies")["PolicyNames"], file=sys.stderr)
+    raise
+PY

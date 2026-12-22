@@ -8,7 +8,8 @@ costs, and the steps you'll follow.
 > **Tokonoma-operated BYOC**
 >
 > If Tokonoma is operating the cluster on your behalf via cross-account
-> access, your walkthrough lives in
+> access, the setup script installs one scoped inline policy by default.
+> Follow
 > [docs/byoc-customer-setup.md](docs/byoc-customer-setup.md). The rest
 > of this README is for self-managed deployments where you apply the
 > platform module yourself.
@@ -261,7 +262,7 @@ module:
 
 ```hcl
 module "tokonoma" {
-  source = "git::git@github.com:tokonoma-ai/tokonoma-setup.git//modules/aws/platform?ref=v0.18.0" # x-release-please-version
+  source = "git::git@github.com:tokonoma-ai/tokonoma-setup.git//modules/aws/platform?ref=v0.18.1" # x-release-please-version
 
   tokonoma_chart_version = "0.49.1"
   # ...

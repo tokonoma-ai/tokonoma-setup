@@ -69,18 +69,15 @@ setup (NLB LCUs plus VPCe hourly plus $0.01/GB processing). Numbers in
 - Tokonoma applies the platform module via cross-account access, using
   `role_arn` and `external_id`.
 - State lives in Tokonoma's S3 backend, one key per customer.
-- The customer applies `ingest-consumer` in their apps VPC; Tokonoma's
-  cross-account role scopes only to the Tokonoma-provisioned VPC and
-  cannot create resources in the customer's apps VPC.
+- The customer applies `ingest-consumer` in their apps VPC. The deployment
+  role can also affect resources outside the cluster VPC in the same account.
+  Review the [role permissions](byoc-customer-setup.md#workload-role-trust-boundary).
 - Typical handoff: Tokonoma provides the customer with the
   `ingest_vpc_endpoint_service_name` output and the `toko_mcp_url`, and
   the customer runs the ingest-consumer module with those as inputs.
 
-PrivateLink is used here rather than peering because Tokonoma's access
-stops at the cluster VPC boundary; peering would require Tokonoma to
-also touch the customer's apps VPC, which would defeat the cross-account
-isolation. Operational simplicity matters more here than the
-data-transfer cost.
+PrivateLink lets the customer connect to the ingest service without
+peering the two VPCs. It does not restrict the deployment role.
 
 ## Memory-only (no ingest)
 
