@@ -59,7 +59,7 @@ resource "aws_route53_zone" "internal" {
 }
 
 module "tokonoma_ingest" {
-  source = "git::git@github.com:tokonoma-ai/tokonoma-setup.git//modules/aws/ingest-consumer?ref=v0.19.0" # x-release-please-version
+  source = "git::git@github.com:tokonoma-ai/tokonoma-setup.git//modules/aws/ingest-consumer?ref=v0.20.0" # x-release-please-version
 
   vpc_id                    = local.apps_vpc_id
   subnet_ids                = local.apps_private_subnet_ids

@@ -266,7 +266,7 @@ module:
 
 ```hcl
 module "tokonoma" {
-  source = "git::git@github.com:tokonoma-ai/tokonoma-setup.git//modules/aws/platform?ref=v0.19.0" # x-release-please-version
+  source = "git::git@github.com:tokonoma-ai/tokonoma-setup.git//modules/aws/platform?ref=v0.20.0" # x-release-please-version
 
   tokonoma_chart_version = "0.50.0"
   # ...
