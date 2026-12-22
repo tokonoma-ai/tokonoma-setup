@@ -40,7 +40,7 @@ module "tokonoma" {
 
   customer               = local.customer
   aws_region             = local.aws_region
-  tokonoma_chart_version = "0.49.1"
+  tokonoma_chart_version = "0.50.0"
 
   # Optional. Public ingress or PrivateLink installs the controller automatically.
   # enable_telemetry     = true  # Create the Quickwit index bucket and grant access

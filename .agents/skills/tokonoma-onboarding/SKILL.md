@@ -195,7 +195,7 @@ deletes the role. If cleanup fails, check the remaining access and retry.
 ## Prerequisites to confirm before they apply
 
 For self-managed, on the apply host:
-- Terraform `>= 1.9.0`
+- Terraform `>= 1.9.0` (not 1.15.0, which fails to initialize the module)
 - AWS CLI v2, authenticated (`aws sts get-caller-identity` should return the
   target account)
 - `kubectl` on `PATH` — required by `bin/deploy` (workload install) and

@@ -12,7 +12,10 @@ expected = {
     "two_zones_without_az_count": (control[:2], workloads[1:]),
     "optional_load_balancers_without_managed_network": (control, workloads),
     "managed_workers_in_one_zone": (control, control[:1]),
+    "private_api_only": (control, workloads),
 }
+# Runs not listed keep the public endpoint and add no rule for the private one.
+private_api = {"private_api_only": [["10.0.8.0/24"]]}
 
 command = ["terraform", "test", "-json", "-verbose", "-filter=tests/existing_network.tftest.hcl"]
 failures = []
@@ -23,20 +26,25 @@ with subprocess.Popen(command, stdout=subprocess.PIPE) as terraform:
             continue
 
         name = event["@testrun"]
-        clusters, workers = [], []
+        clusters, workers, public, api_rules = [], [], [], []
         for resource in event["test_plan"]["resource_changes"]:
             after = resource["change"]["after"]
             if resource["type"] == "aws_eks_cluster":
                 clusters.append(sorted(after["vpc_config"][0]["subnet_ids"]))
+                public.append(after["vpc_config"][0]["endpoint_public_access"])
             elif resource["type"] == "aws_eks_node_group":
                 workers.append(sorted(after["subnet_ids"]))
+            elif resource["address"].endswith('.aws_security_group_rule.cluster["ingress_private_api"]'):
+                api_rules.append(after["cidr_blocks"])
 
         cluster_ids, worker_ids = expected.pop(name)
         if clusters != [cluster_ids] or workers != [worker_ids]:
             failures.append(f"{name}: expected cluster {cluster_ids}, workers {worker_ids}, "
                             f"got clusters {clusters}, workers {workers}")
+        elif public != [name not in private_api] or api_rules != private_api.get(name, []):
+            failures.append(f"{name}: got public endpoint {public}, private API rules {api_rules}")
         else:
-            print(f"{name}: EKS subnets match")
+            print(f"{name}: EKS subnets and API access match")
 
 if terraform.returncode:
     sys.exit("Terraform tests failed. Run terraform test for details.")

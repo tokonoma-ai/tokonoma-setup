@@ -113,6 +113,29 @@ variable "cluster_version" {
   }
 }
 
+variable "enable_public_eks_api" {
+  type        = bool
+  default     = true
+  description = "Give the EKS API a public endpoint beside its private one. Every request still needs AWS credentials. If false, run Terraform, bin/deploy and kubectl from a network that reaches the VPC, and list it in private_eks_api_cidrs."
+
+  validation {
+    condition     = var.enable_public_eks_api || length(var.private_eks_api_cidrs) > 0
+    error_message = "enable_public_eks_api = false requires private_eks_api_cidrs. Without it, Terraform cannot reach the cluster to finish the install."
+  }
+}
+
+variable "private_eks_api_cidrs" {
+  type        = list(string)
+  default     = []
+  nullable    = false
+  description = "IPv4 CIDRs allowed to reach the private EKS API on port 443, such as a VPN or CI runner subnet."
+
+  validation {
+    condition     = alltrue([for cidr in var.private_eks_api_cidrs : can(cidrnetmask(cidr))])
+    error_message = "Each private_eks_api_cidrs entry must be an IPv4 CIDR, such as 10.0.8.0/24."
+  }
+}
+
 variable "existing_vpc_id" {
   type        = string
   default     = null

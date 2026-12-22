@@ -26,7 +26,7 @@
 #   ./bin/render --customer=acme --cluster=acme --region=us-west-2 \
 #                --s3-bucket=acme-tokonoma-indexes \
 #                --attachments-bucket=acme-tokonoma-attachments \
-#                --chart-version=0.49.1
+#                --chart-version=0.50.0
 #
 # Per-cluster value overlay:
 #   --values-overrides-dir=<dir> looks for a `tokonoma.values.yaml` in that

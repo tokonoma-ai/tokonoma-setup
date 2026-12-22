@@ -36,21 +36,37 @@ EKS still needs its own security groups and network interfaces.
   gateway endpoint or NAT. Keep these routes until cleanup finishes.
 - For the private example, leave `enable_telemetry` and `privatelink_enabled`
   off. Omit `toko_mcp_domain` and `hosted_zone_id`. No load balancer tags
-  are needed. The [EKS API](https://docs.aws.amazon.com/eks/latest/userguide/cluster-endpoint.html)
-  still has public and private access. For a private runner, allow TCP
-  port 443 from the runner in a cluster security group.
+  are needed. The EKS API still has a public endpoint; see
+  [Private EKS API](#private-eks-api) to turn it off.
 - If you enable load balancers, the [controller discovers subnets](https://kubernetes-sigs.github.io/aws-load-balancer-controller/latest/deploy/subnet_discovery/)
   across the VPC. Have the network owner tag public subnets in two or more
   zones with `kubernetes.io/role/elb=1` for public ingress. For PrivateLink,
   use `kubernetes.io/role/internal-elb=1` on private subnets. Keep 8 free
   IP addresses per load balancer subnet.
 
+### Private EKS API
+
+The [EKS API](https://docs.aws.amazon.com/eks/latest/userguide/cluster-endpoint.html)
+has a public and a private endpoint by default. Both require AWS credentials.
+To keep only the private one:
+
+```hcl
+enable_public_eks_api = false
+private_eks_api_cidrs = ["10.0.8.0/24"] # where Terraform and kubectl run
+```
+
+Run `terraform apply`, `terraform destroy`, `bin/deploy` and `kubectl` from a
+network in that list with a route to the VPC, such as a VPN or a runner inside
+it. Terraform creates the namespace and StorageClass through this endpoint, so
+an apply from anywhere else creates the cluster and then times out. You can
+change both settings on a running cluster.
+
 ### Test subnet placement
 
 From `modules/aws/platform`, run `terraform init -backend=false` and
 `terraform test`. Then run `python3 tests/check_eks_subnets.py` to check the
-cluster and worker subnets in the mock plans. Terraform assertions cannot
-read those resources inside the EKS module.
+cluster and worker subnets and the API access in the mock plans. Terraform
+assertions cannot read those resources inside the EKS module.
 
 ## Deployment topologies
 

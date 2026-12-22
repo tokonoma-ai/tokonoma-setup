@@ -86,7 +86,7 @@ index retention (defaults to 30 days), and Compute Savings Plans
 1. **Prereqs.**
 
    On the apply host:
-   - Terraform `>= 1.9`
+   - Terraform `>= 1.9` (not 1.15.0, which fails to initialize the module)
    - AWS CLI v2 authenticated to your target account
    - `kubectl`
    - `helm >= 3.8`
@@ -268,7 +268,7 @@ module:
 module "tokonoma" {
   source = "git::git@github.com:tokonoma-ai/tokonoma-setup.git//modules/aws/platform?ref=v0.19.0" # x-release-please-version
 
-  tokonoma_chart_version = "0.49.1"
+  tokonoma_chart_version = "0.50.0"
   # ...
 }
 ```
